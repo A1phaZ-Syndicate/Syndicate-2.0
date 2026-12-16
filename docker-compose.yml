@@ -1,0 +1,15 @@
+services:
+  messenger:
+    build: .
+    container_name: syndicate-messenger
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      SECRET_KEY: "${SECRET_KEY:?Задай SECRET_KEY в .env: openssl rand -hex 32}"
+      DB_PATH: /data/messenger.db
+    volumes:
+      - messenger-data:/data
+
+volumes:
+  messenger-data:

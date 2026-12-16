@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+<title>Синдикат</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#0a0a0c">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Синдикат">
+<link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
+<link rel="icon" href="/static/icons/icon-32.png">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+
+<div id="auth-screen" class="auth">
+  <div class="auth-card">
+    <div class="logo"><img src="/static/icons/icon-192.png" alt="" width="68" height="68"></div>
+    <h1>Синдикат</h1>
+    <p class="muted">Закрытый канал связи</p>
+
+    <div class="tabs">
+      <button class="tab active" data-tab="login">Вход</button>
+      <button class="tab" data-tab="register">Регистрация</button>
+    </div>
+
+    <form id="auth-form" autocomplete="on">
+      <input id="auth-username" name="username" placeholder="Логин" autocomplete="username" required>
+      <input id="auth-display" name="display_name" placeholder="Как тебя показывать" class="hidden">
+      <input id="auth-password" name="password" type="password" placeholder="Пароль" autocomplete="current-password" required>
+      <button type="submit" id="auth-submit" class="primary">Войти</button>
+      <div id="auth-error" class="error"></div>
+    </form>
+  </div>
+</div>
+
+<div id="app" class="app hidden">
+  <aside id="sidebar">
+    <header class="side-head">
+      <div class="me">
+        <div class="avatar" id="me-avatar">?</div>
+        <div class="me-text">
+          <div id="me-name" class="me-name">…</div>
+          <div id="me-status" class="me-status">в сети</div>
+        </div>
+      </div>
+      <div class="side-actions">
+        <button id="btn-new-group" title="Новый чат">＋</button>
+        <button id="btn-logout" title="Выйти">⌫</button>
+      </div>
+    </header>
+
+    <div class="search-wrap">
+      <input id="search" placeholder="Поиск людей или логина">
+    </div>
+
+    <div id="people" class="people hidden"></div>
+    <div id="chat-list" class="chat-list"></div>
+
+    <button id="btn-notify" class="notify-bar" title="Уведомления о новых сообщениях">
+      <span class="notify-dot"></span>
+      <span id="notify-text" class="notify-text">Уведомления выключены</span>
+    </button>
+  </aside>
+
+  <main id="chat-pane" class="chat-pane empty">
+    <div class="empty-state" id="empty-state">
+      <div class="empty-icon">♠</div>
+      <p>Выбери чат слева или найди друга через поиск</p>
+    </div>
+
+    <div id="chat-view" class="chat-view hidden">
+      <header class="chat-head">
+        <button id="btn-back" class="back">‹</button>
+        <div class="avatar" id="chat-avatar">?</div>
+        <div class="chat-head-text">
+          <div id="chat-title" class="chat-title">…</div>
+          <div id="chat-subtitle" class="chat-subtitle"></div>
+        </div>
+      </header>
+
+      <div id="messages" class="messages"></div>
+      <div id="typing" class="typing-line"></div>
+
+      <div class="composer">
+        <form id="composer-form">
+          <input id="composer-input" placeholder="Написать сообщение…" autocomplete="off" maxlength="4000">
+          <button type="submit" class="send" title="Отправить">➤</button>
+        </form>
+      </div>
+    </div>
+  </main>
+</div>
+
+<div id="modal" class="modal hidden">
+  <div class="modal-card">
+    <h2>Новый чат</h2>
+    <input id="group-title" placeholder="Название группы">
+    <div class="modal-sub">Отметь участников</div>
+    <div id="modal-people" class="modal-people"></div>
+    <div class="modal-actions">
+      <button id="modal-cancel" class="ghost">Отмена</button>
+      <button id="modal-create" class="primary">Создать</button>
+    </div>
+    <div id="modal-error" class="error"></div>
+  </div>
+</div>
+
+<div id="install-banner" class="install-banner hidden">
+  <div class="install-text">
+    <strong>Установи на телефон</strong>
+    <span id="install-hint">Будет как обычное приложение, с иконкой на экране</span>
+  </div>
+  <button id="install-go" class="primary">Установить</button>
+  <button id="install-close" class="install-close" title="Скрыть">✕</button>
+</div>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

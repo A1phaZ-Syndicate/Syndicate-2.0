@@ -1,0 +1,92 @@
+ВЕРСИЯ 6 — 16 декабря 2026, уведомления в закрытом APK через Firebase
+
+Это самая свежая версия. Если ты видишь здесь другую дату — архив старый.
+
+ГЛАВНОЕ В ЭТОЙ ВЕРСИИ
+----------------------
+1. Уведомления в ПОЛНОСТЬЮ ЗАКРЫТОМ Android-приложении через Firebase (FCM).
+   Раньше работали только пока приложение живо.
+2. Подключена сборка Firebase: google-services, AndroidX, версия 1.1 (code 2).
+3. Оформление «Синдикат», иконка и Web Push — из версии 5, без изменений.
+
+ОДНО ДЕЙСТВИЕ ТОЛЬКО ЗА ТОБОЙ
+------------------------------
+Нужен свой проект в Firebase и два файла оттуда:
+  google-services.json  ->  положить в android/app/ в репозитории
+  ключ сервисного аккаунта ->  положить на сервер в /data/fcm-service-account.json
+
+Пошагово: 04-FCM-CLOSED-APP.md (9 шагов, ~10 минут)
+
+ВАЖНО: без google-services.json сборка APK УПАДЁТ. Это ожидаемо.
+
+ЧТО ПРОВЕРЕНО ЗДЕСЬ
+--------------------
+- подпись JWT для Google (RS256) проверена криптографически — верная
+- без ключа Firebase сервер не падает, канал молча выключается
+- /api/fcm/register: повторная регистрация не создаёт дубликат
+- /api/fcm/status: считает устройства и мои, и все
+- /api/fcm/test без ключа отвечает понятной причиной, а не ошибкой
+- слишком короткий токен -> 422, запрос без авторизации -> 401
+- два разных человека -> два устройства, счётчики не путаются
+- 22 автопроверки интерфейса и API-тесты проходят
+
+ЧТО ВНУТРИ (52 файла)
+-----------------------
+VERSION.txt             этот файл
+00-MANUAL-AMVERA.md     подробный мануал для Amvera, 12 шагов
+01-START-HERE.md        короткая шпаргалка
+02-ANDROID-APK.md       как собрать APK через GitHub
+03-DESIGN-PUSH.md       дизайн, иконка, Web Push для браузера
+04-FCM-CLOSED-APP.md    уведомления в закрытом APK — новое
+README.md               техническая документация, API
+server.py               сервер: FastAPI + WebSocket + SQLite + Web Push + FCM
+static/                 интерфейс: html, css, js, иконки, service worker
+android/                приложение: MainActivity, MessagingService, Notifications
+.github/                сборка APK на GitHub
+                        СКРЫТАЯ ПАПКА — в Linux видна через Ctrl+H или ls -la
+amvera.yaml             конфигурация Amvera
+Dockerfile              сборка образа
+docker-compose.yml      запуск локально в Docker
+render.yaml             конфигурация Render (запасной вариант)
+requirements.txt        библиотеки Python (pywebpush)
+start-windows.bat       локальный запуск в Windows
+run.sh                  локальный запуск в macOS/Linux
+tests/                  тесты: 22 проверки интерфейса + API
+
+НОВЫЕ ФАЙЛЫ В ANDROID
+----------------------
+MessagingService.java   принимает уведомления от Firebase
+Notifications.java      канал, цвет, показ уведомления
+MainActivity.java       берёт токен устройства и отдаёт интерфейсу
+
+НОВОЕ В API
+------------
+POST /api/fcm/register    сохранить токен телефона
+POST /api/fcm/unregister  удалить токен
+GET  /api/fcm/status      enabled, project, my_devices, all_devices
+POST /api/fcm/test        проверка именно телефонного канала
+
+ЧТО НЕЛЬЗЯ ПЕРЕПУТАТЬ НА AMVERA
+--------------------------------
+тип проекта      : Приложение
+DB_PATH          : /data/messenger.db
+containerPort    : 8000
+persistenceMount : /data
+FCM_CREDENTIALS_FILE : /data/fcm-service-account.json (или env FCM_CREDENTIALS)
+
+ПРОВЕРКА, ЧТО ВСЁ РАБОТАЕТ
+----------------------------
+Открой адрес/healthz. Должно быть:
+{"ok":true,...,"db":"/data/messenger.db","persistent":true}
+
+В логе запуска должны быть строки:
+[push] уведомления готовы
+[fcm] проект ... — уведомления в закрытом приложении готовы
+
+ОГРАНИЧЕНИЯ, О КОТОРЫХ ЧЕСТНО
+------------------------------
+- На телефонах без сервисов Google (часть Huawei, кастомные сборки)
+  FCM не работает в принципе — это ограничение платформы.
+- Xiaomi, Huawei, Oppo душат фоновые службы: нужны разрешения в телефоне.
+- На iPhone Web Push только для приложения с экрана «Домой» (iOS 16.4+).
+- Групповые звонки, шифрование переписки и медиафайлы не входят.

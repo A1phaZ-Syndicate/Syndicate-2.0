@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: syndicate-messenger
+    runtime: docker
+    plan: starter
+    region: frankfurt
+    healthCheckPath: /healthz
+    autoDeploy: true
+    envVars:
+      - key: SECRET_KEY
+        generateValue: true
+      - key: DB_PATH
+        value: /data/messenger.db
+    disk:
+      name: messenger-data
+      mountPath: /data
+      sizeGB: 1

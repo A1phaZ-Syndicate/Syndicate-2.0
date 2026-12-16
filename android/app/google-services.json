@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "58247720101",
+    "project_id": "syndicate-c7639",
+    "storage_bucket": "syndicate-c7639.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:58247720101:android:3dd8138ac29116a998314c",
+        "android_client_info": {
+          "package_name": "ai.syntx.syndicate"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCUk-WxBUg_i46dqeVH2fBUaP6WiXfMRQQ"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
