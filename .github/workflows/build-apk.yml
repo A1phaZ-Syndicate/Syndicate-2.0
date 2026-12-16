@@ -8,6 +8,10 @@ on:
 jobs:
   apk:
     runs-on: ubuntu-latest
+    env:
+      # Номер запуска GitHub Actions. Из него gradle делает versionCode,
+      # чтобы каждая новая сборка была «новее» предыдущей и вставала поверх.
+      BUILD_NUMBER: ${{ github.run_number }}
     steps:
       - name: Забрать код
         uses: actions/checkout@v4
@@ -26,6 +30,16 @@ jobs:
       - name: Собрать APK
         working-directory: android
         run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Показать версию и подпись
+        working-directory: android
+        run: |
+          ls -l app/build/outputs/apk/debug/app-debug.apk
+          if [ -f syndicate-release.jks ]; then
+            echo "Ключ подписи на месте"
+          else
+            echo "ВНИМАНИЕ: android/syndicate-release.jks не найден — APK будет подписан случайным ключом, обновление поверх не встанет"
+          fi
 
       - name: Выложить готовый файл
         uses: actions/upload-artifact@v4
