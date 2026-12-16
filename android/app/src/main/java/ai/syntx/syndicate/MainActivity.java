@@ -5,10 +5,12 @@ import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.app.NotificationManager;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.net.Uri;
+import android.provider.Settings;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -100,6 +102,87 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void requestFcmToken() {
             pushFcmToken();
+        }
+
+        /** Включены ли уведомления для этого приложения в системе. */
+        @JavascriptInterface
+        public boolean notificationsEnabled() {
+            return MainActivity.this.notificationsEnabled();
+        }
+
+        /** Нажали «Включить уведомления»: системный запрос или экран настроек. */
+        @JavascriptInterface
+        public void requestNotifications() {
+            runOnUiThread(() -> askNotificationsInteractive());
+        }
+    }
+
+    /** Разрешены ли уведомления этому приложению. */
+    private boolean notificationsEnabled() {
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED) {
+            return false;
+        }
+        NotificationManager manager =
+                (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+        return manager == null || manager.areNotificationsEnabled();
+    }
+
+    /** Сообщить интерфейсу, что состояние уведомлений могло измениться. */
+    private void updateNotifyState() {
+        runOnUiThread(() -> {
+            if (web == null) return;
+            web.evaluateJavascript(
+                    "window.__syndicateNotifyChanged&&window.__syndicateNotifyChanged();", null);
+        });
+    }
+
+    /** Кнопка «Включить уведомления» в приложении: попросить разрешение,
+     *  а если система больше не спрашивает — открыть настройки уведомлений. */
+    private void askNotificationsInteractive() {
+        if (notificationsEnabled()) {
+            updateNotifyState();
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED) {
+            boolean asked = prefs().getBoolean("notify_asked", false);
+            boolean mayAskAgain = !asked
+                    || shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS);
+            if (mayAskAgain) {
+                prefs().edit().putBoolean("notify_asked", true).apply();
+                requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS},
+                        PERMISSION_NOTIFICATIONS);
+                return;
+            }
+        }
+        openAppNotificationSettings();
+    }
+
+    private void openAppNotificationSettings() {
+        try {
+            Intent intent = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS);
+            intent.putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName());
+            startActivity(intent);
+        } catch (Exception first) {
+            try {
+                Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+                intent.setData(Uri.parse("package:" + getPackageName()));
+                startActivity(intent);
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions,
+                                           int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == PERMISSION_NOTIFICATIONS) {
+            if (notificationsEnabled()) pushFcmToken();
+            updateNotifyState();
         }
     }
 
@@ -466,6 +549,7 @@ public class MainActivity extends Activity {
         super.onResume();
         VISIBLE = true;
         if (web != null) web.onResume();
+        updateNotifyState();
     }
 
     @Override
