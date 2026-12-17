@@ -5,6 +5,7 @@ import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
@@ -113,6 +114,12 @@ public class MainActivity extends Activity {
             return MainActivity.this.notificationsEnabled();
         }
 
+        /** Точное состояние: "on" | "off" (ещё не спрашивали) | "denied" | "channel". */
+        @JavascriptInterface
+        public String notificationState() {
+            return MainActivity.this.notificationState();
+        }
+
         /** Нажали «Включить уведомления»: системный запрос или экран настроек. */
         @JavascriptInterface
         public void requestNotifications() {
@@ -132,12 +139,61 @@ public class MainActivity extends Activity {
         return manager == null || manager.areNotificationsEnabled();
     }
 
+    /**
+     * Состояние уведомлений словами, чтобы строка внизу экрана не врала:
+     *   on      — разрешено и канал включён;
+     *   off     — разрешение ещё не спрашивали (можно включить одним нажатием);
+     *   denied  — запрещено в настройках телефона (или отклонено раньше);
+     *   channel — канал «Сообщения» выключен в настройках приложения.
+     */
+    private String notificationState() {
+        // Сначала разрешение (Android 13+): без него система тоже отвечает
+        // «выключено», но человеку важно различать «ещё не спрашивали» и «запрещено».
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED) {
+            boolean asked = prefs().getBoolean("notify_asked", false);
+            return asked ? "denied" : "off";
+        }
+        NotificationManager manager =
+                (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+        if (manager != null) {
+            if (!manager.areNotificationsEnabled()) return "denied";
+            if (Build.VERSION.SDK_INT >= 26) {
+                NotificationChannel channel = manager.getNotificationChannel(Notifications.CHANNEL_ID);
+                if (channel != null
+                        && channel.getImportance() == NotificationManager.IMPORTANCE_NONE) {
+                    return "channel";
+                }
+            }
+        }
+        return "on";
+    }
+
     /** Сообщить интерфейсу, что состояние уведомлений могло измениться. */
     private void updateNotifyState() {
         runOnUiThread(() -> {
             if (web == null) return;
             web.evaluateJavascript(
                     "window.__syndicateNotifyChanged&&window.__syndicateNotifyChanged();", null);
+        });
+    }
+
+    /** Приложение вернулось на экран: интерфейс сразу поднимает сокет и догружает пропущенное. */
+    private void notifyResumed() {
+        runOnUiThread(() -> {
+            if (web == null) return;
+            web.evaluateJavascript(
+                    "window.__syndicateResumed&&window.__syndicateResumed();", null);
+        });
+    }
+
+    /** Приложение ушло в фон: интерфейс сам закрывает сокет (см. suspendSocket в app.js). */
+    private void notifyPaused() {
+        runOnUiThread(() -> {
+            if (web == null) return;
+            web.evaluateJavascript(
+                    "window.__syndicatePaused&&window.__syndicatePaused();", null);
         });
     }
 
@@ -589,12 +645,14 @@ public class MainActivity extends Activity {
         super.onResume();
         VISIBLE = true;
         if (web != null) web.onResume();
+        notifyResumed();
         updateNotifyState();
     }
 
     @Override
     protected void onPause() {
         VISIBLE = false;
+        notifyPaused();
         if (web != null) web.onPause();
         super.onPause();
     }
