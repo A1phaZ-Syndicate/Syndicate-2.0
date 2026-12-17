@@ -231,6 +231,21 @@ CREATE TABLE IF NOT EXISTS media (
     name       TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_media_chat ON media(chat_id);
+-- Что я удалил у себя: сообщение остаётся в базе для остальных, а мне не показывается.
+CREATE TABLE IF NOT EXISTS message_hidden (
+    message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    hidden_at  INTEGER NOT NULL,
+    PRIMARY KEY (message_id, user_id)
+);
+-- Чат, удалённый у себя: скрыты все сообщения с id <= hidden_up_to. Новое сообщение вернёт чат в список.
+CREATE TABLE IF NOT EXISTS chat_hidden (
+    chat_id      INTEGER NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+    user_id      INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    hidden_up_to INTEGER NOT NULL DEFAULT 0,
+    hidden_at    INTEGER NOT NULL,
+    PRIMARY KEY (chat_id, user_id)
+);
 """
 
 PALETTE = ["#e17076", "#7bc862", "#e5ca77", "#65aadd", "#a695e7",
@@ -843,6 +858,23 @@ def _media_path(media_id: str) -> str:
     return os.path.join(MEDIA_DIR, f"{media_id}.img")
 
 
+def _remove_media_file(media_id: Optional[str]) -> None:
+    """Стереть файл вложения с диска (после удаления сообщения/чата у всех)."""
+    if not media_id:
+        return
+    try:
+        os.remove(_media_path(media_id))
+    except OSError:
+        pass
+
+
+def chat_hidden_up_to(conn: sqlite3.Connection, chat_id: int, user_id: int) -> int:
+    """До какого сообщения включительно чат скрыт у меня. 0 — чат не скрыт."""
+    row = conn.execute("SELECT hidden_up_to FROM chat_hidden WHERE chat_id = ? AND user_id = ?",
+                       (chat_id, user_id)).fetchone()
+    return row["hidden_up_to"] if row else 0
+
+
 def media_url(media_id: str) -> str:
     return f"/api/media/{media_id}"
 
@@ -955,17 +987,21 @@ def chat_payload(conn: sqlite3.Connection, chat_id: int, me_id: int) -> Optional
         "WHERE m.chat_id = ? ORDER BY u.display_name", (chat_id,)).fetchall()
     if me_id not in [m["id"] for m in members]:
         return None
+    hidden_up_to = chat_hidden_up_to(conn, chat_id, me_id)
     last = conn.execute(
         "SELECT msg.*, u.display_name AS author_name, u.avatar_color AS author_color, u.avatar_ver AS author_avatar_ver "
         "FROM messages msg JOIN users u ON u.id = msg.user_id "
-        "WHERE msg.chat_id = ? ORDER BY msg.id DESC LIMIT 1", (chat_id,)).fetchone()
+        "WHERE msg.chat_id = ? AND msg.id > ? "
+        "AND NOT EXISTS (SELECT 1 FROM message_hidden mh WHERE mh.message_id = msg.id AND mh.user_id = ?) "
+        "ORDER BY msg.id DESC LIMIT 1", (chat_id, hidden_up_to, me_id)).fetchone()
     mine = conn.execute(
         "SELECT last_read_id FROM chat_members WHERE chat_id = ? AND user_id = ?",
         (chat_id, me_id)).fetchone()
     last_read = mine["last_read_id"] if mine else 0
     unread = conn.execute(
-        "SELECT COUNT(*) AS c FROM messages WHERE chat_id = ? AND id > ? AND user_id != ?",
-        (chat_id, last_read, me_id)).fetchone()["c"]
+        "SELECT COUNT(*) AS c FROM messages WHERE chat_id = ? AND id > ? AND user_id != ? "
+        "AND NOT EXISTS (SELECT 1 FROM message_hidden mh WHERE mh.message_id = messages.id AND mh.user_id = ?)",
+        (chat_id, max(last_read, hidden_up_to), me_id, me_id)).fetchone()["c"]
 
     title = chat["title"]
     if chat["type"] == "direct":
@@ -976,6 +1012,7 @@ def chat_payload(conn: sqlite3.Connection, chat_id: int, me_id: int) -> Optional
         "id": chat["id"],
         "type": chat["type"],
         "title": title,
+        "created_by": chat["created_by"],
         "members": [user_public(m) for m in members],
         "last_message": message_public(last, reply_public(conn, last["reply_to"]),
                                        media_public(conn, last["media_id"])) if last else None,
@@ -1284,19 +1321,29 @@ def list_chats(user=Depends(current_user)):
                 f"WHERE cm.chat_id IN ({marks}) ORDER BY u.display_name", ids).fetchall():
             members.setdefault(r["chat_id"], []).append(r)
 
+        hidden_up_to = {r["chat_id"]: r["hidden_up_to"] for r in conn.execute(
+            "SELECT chat_id, hidden_up_to FROM chat_hidden WHERE user_id = ?", (me_id,)).fetchall()}
+
+        # Последнее сообщение — то, что я не удалял у себя и что новее скрытой части чата.
         last_rows = conn.execute(
             "SELECT msg.*, u.display_name AS author_name, u.avatar_color AS author_color, "
             "u.avatar_ver AS author_avatar_ver FROM messages msg "
             "JOIN users u ON u.id = msg.user_id "
-            f"WHERE msg.id IN (SELECT MAX(id) FROM messages WHERE chat_id IN ({marks}) "
-            "GROUP BY chat_id)", ids).fetchall()
+            "WHERE msg.id IN (SELECT MAX(m2.id) FROM messages m2 "
+            "LEFT JOIN chat_hidden ch2 ON ch2.chat_id = m2.chat_id AND ch2.user_id = ? "
+            f"WHERE m2.chat_id IN ({marks}) AND m2.id > COALESCE(ch2.hidden_up_to, 0) "
+            "AND NOT EXISTS (SELECT 1 FROM message_hidden mh WHERE mh.message_id = m2.id AND mh.user_id = ?) "
+            "GROUP BY m2.chat_id)", [me_id, *ids, me_id]).fetchall()
         last_by_chat = {r["chat_id"]: p for r, p in zip(last_rows, public_messages(conn, last_rows))}
 
         unread = {r["chat_id"]: r["c"] for r in conn.execute(
             "SELECT msg.chat_id AS chat_id, COUNT(*) AS c FROM messages msg "
             "JOIN chat_members cm ON cm.chat_id = msg.chat_id AND cm.user_id = ? "
+            "LEFT JOIN chat_hidden ch ON ch.chat_id = msg.chat_id AND ch.user_id = ? "
             f"WHERE msg.chat_id IN ({marks}) AND msg.id > cm.last_read_id AND msg.user_id != ? "
-            "GROUP BY msg.chat_id", [me_id, *ids, me_id]).fetchall()}
+            "AND msg.id > COALESCE(ch.hidden_up_to, 0) "
+            "AND NOT EXISTS (SELECT 1 FROM message_hidden mh WHERE mh.message_id = msg.id AND mh.user_id = ?) "
+            "GROUP BY msg.chat_id", [me_id, me_id, *ids, me_id, me_id]).fetchall()}
 
         photos = _avatar_ids()
         chats = []
@@ -1305,6 +1352,8 @@ def list_chats(user=Depends(current_user)):
             mem = members.get(cid, [])
             if me_id not in [m["id"] for m in mem]:
                 continue
+            if cid in hidden_up_to and cid not in last_by_chat:
+                continue  # чат удалён у меня, и с тех пор в нём никто не писал
             title = row["title"]
             if row["type"] == "direct":
                 other = next((m for m in mem if m["id"] != me_id), None)
@@ -1313,6 +1362,7 @@ def list_chats(user=Depends(current_user)):
                 "id": cid,
                 "type": row["type"],
                 "title": title,
+                "created_by": row["created_by"],
                 "members": [user_public(m, photos) for m in mem],
                 "last_message": last_by_chat.get(cid),
                 "unread": unread.get(cid, 0),
@@ -1405,9 +1455,11 @@ def get_messages(chat_id: int, before: Optional[int] = None, limit: int = 60,
             (chat_id, user["id"])).fetchone()
         if not member:
             raise HTTPException(403, "Нет доступа к этому чату")
+        hidden_up_to = chat_hidden_up_to(conn, chat_id, user["id"])
         sql = ("SELECT msg.*, u.display_name AS author_name, u.avatar_color AS author_color, u.avatar_ver AS author_avatar_ver "
-               "FROM messages msg JOIN users u ON u.id = msg.user_id WHERE msg.chat_id = ?")
-        params: list = [chat_id]
+               "FROM messages msg JOIN users u ON u.id = msg.user_id WHERE msg.chat_id = ? AND msg.id > ? "
+               "AND NOT EXISTS (SELECT 1 FROM message_hidden mh WHERE mh.message_id = msg.id AND mh.user_id = ?)")
+        params: list = [chat_id, hidden_up_to, user["id"]]
         if before:
             sql += " AND msg.id < ?"
             params.append(before)
@@ -1607,6 +1659,10 @@ async def forward_message(chat_id: int, data: ForwardIn, user=Depends(current_us
             (data.message_id,)).fetchone()
         if src is None:
             raise HTTPException(404, "\u0421\u043e\u043e\u0431\u0449\u0435\u043d\u0438\u0435 \u043d\u0435 \u043d\u0430\u0439\u0434\u0435\u043d\u043e")
+        # Удалённое у себя пересылать нельзя: для меня его уже нет.
+        if conn.execute("SELECT 1 FROM message_hidden WHERE message_id = ? AND user_id = ?",
+                         (data.message_id, user["id"])).fetchone():
+            raise HTTPException(404, "Сообщение не найдено")
         source_member = conn.execute(
             "SELECT 1 FROM chat_members WHERE chat_id = ? AND user_id = ?",
             (src["chat_id"], user["id"])).fetchone()
@@ -1662,6 +1718,110 @@ async def mark_read(chat_id: int, data: ReadIn, user=Depends(current_user)):
     await hub.broadcast(members, {"type": "read", "chat_id": chat_id,
                                   "user_id": user["id"], "last_read_id": data.last_read_id})
     return {"ok": True}
+
+
+# ---------------------------------------------------------------- удаление сообщений и чатов
+
+@app.delete("/api/chats/{chat_id}/messages/{message_id}")
+async def delete_message(chat_id: int, message_id: int, scope: str = "me",
+                         user=Depends(current_user)):
+    """Удалить сообщение. scope=me — только у себя, scope=all — у всех («у собеседника»).
+
+    У себя может любой участник чата. У всех — автор сообщения, а в группе ещё и её создатель.
+    Удалённое у всех стирается из базы вместе с вложением; удалённое у себя просто перестаёт
+    мне показываться — у остальных остаётся.
+    """
+    if scope not in ("me", "all"):
+        raise HTTPException(400, "scope: me или all")
+    me_id = user["id"]
+    now = int(time.time())
+    media_id = None
+    with closing(db()) as conn, conn:
+        member = conn.execute(
+            "SELECT 1 FROM chat_members WHERE chat_id = ? AND user_id = ?",
+            (chat_id, me_id)).fetchone()
+        if not member:
+            raise HTTPException(403, "Нет доступа к этому чату")
+        msg = conn.execute("SELECT * FROM messages WHERE id = ? AND chat_id = ?",
+                           (message_id, chat_id)).fetchone()
+        if msg is None:
+            raise HTTPException(404, "Сообщение не найдено")
+        chat = conn.execute("SELECT * FROM chats WHERE id = ?", (chat_id,)).fetchone()
+        members = chat_member_ids(conn, chat_id)
+        if scope == "me":
+            conn.execute(
+                "INSERT OR IGNORE INTO message_hidden (message_id, user_id, hidden_at) VALUES (?,?,?)",
+                (message_id, me_id, now))
+        else:
+            can_all = msg["user_id"] == me_id or (
+                chat is not None and chat["type"] == "group" and chat["created_by"] == me_id)
+            if not can_all:
+                raise HTTPException(403, "Удалить у всех может автор, а в группе — ещё и её создатель")
+            media_id = msg["media_id"]
+            conn.execute("DELETE FROM messages WHERE id = ?", (message_id,))
+            conn.execute("UPDATE messages SET reply_to = NULL WHERE reply_to = ?", (message_id,))
+            if media_id:
+                conn.execute("DELETE FROM media WHERE id = ?", (media_id,))
+    if scope == "all":
+        _remove_media_file(media_id)
+        await hub.broadcast(members, {"type": "message_deleted", "chat_id": chat_id,
+                                      "message_id": message_id, "scope": "all"})
+    else:
+        await hub.send(me_id, {"type": "message_deleted", "chat_id": chat_id,
+                               "message_id": message_id, "scope": "me"})
+    return {"ok": True, "chat_id": chat_id, "message_id": message_id, "scope": scope}
+
+
+@app.delete("/api/chats/{chat_id}")
+async def delete_chat(chat_id: int, scope: str = "me", user=Depends(current_user)):
+    """Удалить чат. scope=me — только у себя: история скрывается, и чат вернётся,
+    когда в нём появится новое сообщение. scope=all — у всех участников: переписка и
+    вложения стираются совсем. У всех в личном чате может любой из двоих, в группе — только
+    её создатель.
+    """
+    if scope not in ("me", "all"):
+        raise HTTPException(400, "scope: me или all")
+    me_id = user["id"]
+    now = int(time.time())
+    media_ids: List[str] = []
+    with closing(db()) as conn, conn:
+        member = conn.execute(
+            "SELECT 1 FROM chat_members WHERE chat_id = ? AND user_id = ?",
+            (chat_id, me_id)).fetchone()
+        if not member:
+            raise HTTPException(403, "Нет доступа к этому чату")
+        chat = conn.execute("SELECT * FROM chats WHERE id = ?", (chat_id,)).fetchone()
+        if chat is None:
+            raise HTTPException(404, "Чат не найден")
+        members = chat_member_ids(conn, chat_id)
+        if scope == "me":
+            last_id = conn.execute("SELECT COALESCE(MAX(id), 0) AS m FROM messages WHERE chat_id = ?",
+                                   (chat_id,)).fetchone()["m"]
+            conn.execute(
+                "INSERT OR REPLACE INTO chat_hidden (chat_id, user_id, hidden_up_to, hidden_at) "
+                "VALUES (?,?,?,?)", (chat_id, me_id, last_id, now))
+            conn.execute(
+                "UPDATE chat_members SET last_read_id = MAX(last_read_id, ?) "
+                "WHERE chat_id = ? AND user_id = ?", (last_id, chat_id, me_id))
+        else:
+            if chat["type"] != "direct" and chat["created_by"] != me_id:
+                raise HTTPException(403, "Удалить группу у всех может только её создатель")
+            media_ids = [r["id"] for r in conn.execute(
+                "SELECT id FROM media WHERE chat_id = ?", (chat_id,)).fetchall()]
+            conn.execute("DELETE FROM message_hidden WHERE message_id IN "
+                         "(SELECT id FROM messages WHERE chat_id = ?)", (chat_id,))
+            conn.execute("DELETE FROM messages WHERE chat_id = ?", (chat_id,))
+            conn.execute("DELETE FROM media WHERE chat_id = ?", (chat_id,))
+            conn.execute("DELETE FROM chat_hidden WHERE chat_id = ?", (chat_id,))
+            conn.execute("DELETE FROM chat_members WHERE chat_id = ?", (chat_id,))
+            conn.execute("DELETE FROM chats WHERE id = ?", (chat_id,))
+    if scope == "me":
+        await hub.send(me_id, {"type": "chat_deleted", "chat_id": chat_id, "scope": "me"})
+    else:
+        for mid in media_ids:
+            _remove_media_file(mid)
+        await hub.broadcast(members, {"type": "chat_deleted", "chat_id": chat_id, "scope": "all"})
+    return {"ok": True, "chat_id": chat_id, "scope": scope}
 
 
 

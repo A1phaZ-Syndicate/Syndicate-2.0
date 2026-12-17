@@ -84,7 +84,7 @@ def main() -> int:
         info = client.get("/healthz").json()
     res.append(("healthz: есть поле journal", info.get("journal") in ("wal", "memory", "delete", "truncate", "persist")))
     res.append(("healthz: есть поле db_ms (число)", isinstance(info.get("db_ms"), int)))
-    res.append(("healthz: web — 6.14", info.get("web") == "6.14"))
+    res.append(("healthz: web — 6.15", info.get("web") == "6.15"))
 
     failed = [r for r in res if not r[1]]
     for name, good in res:

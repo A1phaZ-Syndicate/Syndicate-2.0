@@ -335,6 +335,99 @@ process.on('unhandledRejection', (err) => {
     /padding:\s*0\b/.test(pickCss) && /width:\s*20px/.test(pickCss)]);
   res.push(['в CSS есть подсветка выбранной строки', css.includes('.modal-people .row.selected')]);
 
+  // ---------- 12. удаление сообщения и чата: у себя / у всех ----------
+  {
+    const env = makeEnv();
+    const { doc, click, dblclick, calls, sockets } = env;
+    await wait(160);
+    const rows = () => Array.from(doc.querySelectorAll('#chat-list .row'));
+    push('у каждой строки чата есть кнопка «⋯» для действий с чатом',
+      doc.querySelectorAll('#chat-list .row-more').length === rows().length && rows().length === 2);
+
+    // личный чат: «⋯» → меню, «у обоих» доступно
+    click(rows()[0].querySelector('.row-more'));
+    push('«⋯» у личного чата открывает меню удаления чата', !doc.querySelector('#chat-actions').classList.contains('hidden'));
+    push('в личном чате есть «удалить у меня и у собеседника»',
+      !doc.querySelector('#chat-actions [data-chat-act="delete-all"]').classList.contains('hidden') &&
+      doc.querySelector('#chat-actions [data-chat-act="delete-all"]').textContent.includes('собеседника'));
+    click(doc.querySelector('#chat-actions [data-chat-act="cancel"]'));
+    push('«Отмена» закрывает меню чата', doc.querySelector('#chat-actions').classList.contains('hidden'));
+
+    // группа: «у всех» только у создателя (в моке создатель не я)
+    click(rows()[1].querySelector('.row-more'));
+    push('в чужой группе «у всех» не предлагается, только «у себя»',
+      doc.querySelector('#chat-actions [data-chat-act="delete-all"]').classList.contains('hidden') &&
+      !doc.querySelector('#chat-actions [data-chat-act="delete-me"]').classList.contains('hidden'));
+    click(doc.querySelector('#chat-actions [data-chat-act="cancel"]'));
+
+    // удалить своё сообщение у всех
+    click(rows()[0]);   // открыть личный чат
+    await wait(200);
+    dblclick(doc.querySelector('#messages .msg[data-uid="1"] .text'));
+    push('в меню сообщения есть «Удалить»', !doc.querySelector('#msg-actions').classList.contains('hidden') &&
+      !!doc.querySelector('#msg-actions [data-act="delete"]'));
+    click(doc.querySelector('#msg-actions [data-act="delete"]'));
+    push('«Удалить» открывает выбор: у себя или у всех',
+      !doc.querySelector('#msg-delete').classList.contains('hidden') &&
+      !doc.querySelector('#msg-delete [data-del="all"]').classList.contains('hidden') &&
+      doc.querySelector('#msg-delete [data-del="all"]').textContent.includes('у обоих'));
+    const before = calls.length;
+    click(doc.querySelector('#msg-delete [data-del="all"]'));
+    await wait(60);
+    const delCall = calls.slice(before).find((c) => c[1] === 'DELETE');
+    push('своё сообщение удаляется запросом DELETE …?scope=all',
+      !!delCall && delCall[0] === '/api/chats/1/messages/3?scope=all');
+    push('удалённое сообщение исчезает из ленты', !doc.querySelector('#messages .msg[data-id="3"]'));
+    push('и показывает «удалено у всех»', doc.querySelector('#toast').textContent.includes('у всех'));
+
+    // по сокету: сообщение удалено у всех — пропадает без запроса
+    sockets[0].onmessage({ data: JSON.stringify({ type: 'message_deleted', chat_id: 1, message_id: 2, scope: 'all' }) });
+    await wait(60);
+    push('по сокету: удалённое у всех сообщение пропадает и без запроса', !doc.querySelector('#messages .msg[data-id="2"]'));
+
+    // чужое сообщение: только «у себя»
+    dblclick(doc.querySelector('#messages .msg[data-uid="2"] .text'));
+    click(doc.querySelector('#msg-actions [data-act="delete"]'));
+    push('у чужого сообщения «у всех» нет, только «у себя»',
+      doc.querySelector('#msg-delete [data-del="all"]').classList.contains('hidden') &&
+      !doc.querySelector('#msg-delete [data-del="me"]').classList.contains('hidden'));
+    const before2 = calls.length;
+    click(doc.querySelector('#msg-delete [data-del="me"]'));
+    await wait(60);
+    const delCall2 = calls.slice(before2).find((c) => c[1] === 'DELETE');
+    push('чужое сообщение удаляется только у себя (?scope=me)',
+      !!delCall2 && delCall2[0] === '/api/chats/1/messages/1?scope=me');
+    push('и пропадает из ленты', !doc.querySelector('#messages .msg[data-id="1"]'));
+
+    // удалить открытый чат у обоих
+    click(rows()[0].querySelector('.row-more'));
+    const before3 = calls.length;
+    click(doc.querySelector('#chat-actions [data-chat-act="delete-all"]'));
+    await wait(60);
+    const chatDel = calls.slice(before3).find((c) => c[1] === 'DELETE');
+    push('чат удаляется запросом DELETE /api/chats/1?scope=all', !!chatDel && chatDel[0] === '/api/chats/1?scope=all');
+    push('удалённый чат пропадает из списка', doc.querySelectorAll('#chat-list .row').length === 1);
+    push('открытый чат закрывается — панель пустая',
+      doc.querySelector('#chat-pane').classList.contains('empty') && !!doc.querySelector('#empty-state'));
+
+    // по сокету: чат удалён на другом устройстве
+    sockets[0].onmessage({ data: JSON.stringify({ type: 'chat_deleted', chat_id: 2, scope: 'me' }) });
+    await wait(30);
+    push('по сокету: удалённый чат исчезает из списка', doc.querySelectorAll('#chat-list .row').length === 0);
+  }
+
+  // создателю группы доступно «удалить у всех»
+  {
+    chatGroup.created_by = me.id;
+    const env = makeEnv();
+    await wait(160);
+    const groupRow = env.doc.querySelectorAll('#chat-list .row')[1];
+    env.click(groupRow.querySelector('.row-more'));
+    push('создателю группы доступно «удалить у всех»',
+      !env.doc.querySelector('#chat-actions [data-chat-act="delete-all"]').classList.contains('hidden'));
+    delete chatGroup.created_by;
+  }
+
   const failed = res.filter((r) => !r[1]);
   res.forEach((r) => console.log((r[1] ? '✓ ' : '✗ ') + r[0]));
   console.log(failed.length ? `\nПРОВАЛЕНО: ${failed.length}` : '\nВСЕ ПРОВЕРКИ ПРОЙДЕНЫ: ' + res.length);

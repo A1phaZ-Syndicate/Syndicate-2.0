@@ -12,7 +12,7 @@
 <meta name="apple-mobile-web-app-title" content="Синдикат">
 <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
 <link rel="icon" href="/static/icons/icon-32.png">
-<link rel="stylesheet" href="/static/style.css?v=6.14">
+<link rel="stylesheet" href="/static/style.css?v=6.15">
 </head>
 <body>
 
@@ -145,7 +145,30 @@
     <button type="button" class="sheet-item" data-act="forward">↪ Переслать</button>
     <button type="button" class="sheet-item" data-act="save">⬇ Сохранить</button>
     <button type="button" class="sheet-item" data-act="copy">⧉ Копировать текст</button>
+    <button type="button" class="sheet-item sheet-danger" data-act="delete">🗑 Удалить</button>
     <button type="button" class="sheet-item sheet-cancel" data-act="cancel">Отмена</button>
+  </div>
+</div>
+
+<!-- Удаление сообщения: у себя или у всех (у собеседника). Кнопка «у всех» — только у своих сообщений -->
+<div id="msg-delete" class="sheet hidden">
+  <div class="sheet-card">
+    <div class="sheet-title">Удалить сообщение?</div>
+    <div id="msg-delete-sub" class="sheet-sub"></div>
+    <button type="button" class="sheet-item sheet-danger" data-del="all">🗑 Удалить у всех</button>
+    <button type="button" class="sheet-item" data-del="me">👤 Удалить у себя</button>
+    <button type="button" class="sheet-item sheet-cancel" data-del="cancel">Отмена</button>
+  </div>
+</div>
+
+<!-- Действия с чатом: удалить у себя или у обоих (у собеседника) -->
+<div id="chat-actions" class="sheet hidden">
+  <div class="sheet-card">
+    <div id="chat-actions-title" class="sheet-title">Удалить чат?</div>
+    <div class="sheet-sub">У себя — чат исчезнет только у тебя, переписка у собеседника останется.</div>
+    <button type="button" class="sheet-item sheet-danger" data-chat-act="delete-all">🗑 Удалить у обоих</button>
+    <button type="button" class="sheet-item" data-chat-act="delete-me">👤 Удалить только у себя</button>
+    <button type="button" class="sheet-item sheet-cancel" data-chat-act="cancel">Отмена</button>
   </div>
 </div>
 
@@ -160,6 +183,6 @@
   <button id="install-close" class="install-close" title="Скрыть">✕</button>
 </div>
 
-<script src="/static/app.js?v=6.14"></script>
+<script src="/static/app.js?v=6.15"></script>
 </body>
 </html>

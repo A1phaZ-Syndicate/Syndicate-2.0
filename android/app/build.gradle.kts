@@ -7,6 +7,11 @@ plugins {
 // Без него каждая сборка на GitHub подписывалась бы случайным ключом, и
 // Android не давал бы поставить новый APK поверх старого.
 val signingKeyStore = rootProject.file("syndicate-release.jks")
+if (!signingKeyStore.exists()) {
+    throw GradleException(
+        "Нет android/syndicate-release.jks — без постоянного ключа подписи новый APK не встанет " +
+        "поверх старого: каждая сборка получит случайный ключ. Положи файл на место (он есть в архиве).")
+}
 val hasSigningKey = signingKeyStore.exists()
 val signingStorePassword = System.getenv("KEYSTORE_PASSWORD") ?: "syndicate2026"
 val signingKeyAlias = System.getenv("KEY_ALIAS") ?: "syndicate"
@@ -16,6 +21,14 @@ val signingKeyPassword = System.getenv("KEY_PASSWORD") ?: "syndicate2026"
 // больше предыдущей — иначе Android откажется обновлять приложение.
 val buildNumber = (System.getenv("BUILD_NUMBER") ?: "").toIntOrNull() ?: 0
 
+// versionCode обязан расти от сборки к сборке. Одного номера запуска GitHub для этого мало:
+// если репозиторий пересоздали или залили архив заново, счёт начинается с 1 — и Android
+// отказывается ставить «старую» по коду версию поверх новой. Поэтому дополнительно
+// берём время сборки (минуты с 1 января 2026 года): каждая следующая сборка точно новее.
+val versionCodeEpoch = 1767225600L // 2026-01-01 00:00:00 UTC
+val timeCode = ((System.currentTimeMillis() / 1000L - versionCodeEpoch) / 60L).toInt()
+val nextVersionCode = maxOf(100 + buildNumber, timeCode)
+
 android {
     namespace = "ai.syntx.syndicate"
     compileSdk = 34
@@ -24,8 +37,8 @@ android {
         applicationId = "ai.syntx.syndicate"
         minSdk = 24
         targetSdk = 34
-        versionCode = 100 + buildNumber
-        versionName = "1.3"
+        versionCode = nextVersionCode
+        versionName = "1.4"
     }
 
     signingConfigs {

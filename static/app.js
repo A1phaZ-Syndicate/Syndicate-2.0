@@ -3,7 +3,7 @@
   "use strict";
 
   const $ = (sel) => document.querySelector(sel);
-  const APP_VERSION = "6.14";
+  const APP_VERSION = "6.15";
   window.__syndicateVersion = APP_VERSION;
 
   // Страница могла прийти из старого кеша (service worker отдаёт её из кеша) и
@@ -354,6 +354,8 @@
     return `<div class="avatar" style="background-color:${esc(color)}">${esc(initials(name))}</div>`;
   }
 
+  let suppressRowClick = null;
+
   function renderChatList() {
     const list = $("#chat-list");
     const sorted = [...state.chats].sort((a, b) => {
@@ -399,8 +401,31 @@
             <div class="row-sub">${esc(preview).slice(0, 120)}</div>
             ${chat.unread ? `<div class="badge">${chat.unread}</div>` : ""}
           </div>
-        </div>`;
-      row.addEventListener("click", () => openChat(chat.id));
+        </div>
+        <button type="button" class="row-more" title="Действия с чатом" aria-label="Действия с чатом">⋯</button>`;
+      row.querySelector(".row-more").addEventListener("click", (e) => {
+        e.stopPropagation();
+        openChatActions(chat);
+      });
+      row.addEventListener("contextmenu", (e) => { e.preventDefault(); openChatActions(chat); });
+      // На телефоне то же меню — долгим нажатием; после него обычный клик не открывает чат.
+      let pressTimer = null;
+      const pressCancel = () => { if (pressTimer) { clearTimeout(pressTimer); pressTimer = null; } };
+      row.addEventListener("touchstart", () => {
+        pressCancel();
+        pressTimer = setTimeout(() => {
+          pressTimer = null;
+          suppressRowClick = chat.id;
+          openChatActions(chat);
+        }, 520);
+      }, { passive: true });
+      row.addEventListener("touchend", pressCancel);
+      row.addEventListener("touchmove", pressCancel);
+      row.addEventListener("touchcancel", pressCancel);
+      row.addEventListener("click", () => {
+        if (suppressRowClick === chat.id) { suppressRowClick = null; return; }
+        openChat(chat.id);
+      });
       list.appendChild(row);
     }
   }
@@ -843,6 +868,7 @@
     else if (act === "forward") openForward(m);
     else if (act === "save") saveMedia(m.media);
     else if (act === "copy") copyText(m.text);
+    else if (act === "delete") openDeleteMessage(m);
   });
 
   function bindLongPress(el, m) {
@@ -862,6 +888,167 @@
       if (skip(e.target)) return;
       openMessageActions(m);
     });
+  }
+
+  /* ---- удаление сообщения: у себя или у всех (у собеседника) ---- */
+
+  let deleteMessageTarget = null;
+
+  function openDeleteMessage(m) {
+    const sheet = $("#msg-delete");
+    if (!sheet) return;
+    deleteMessageTarget = m;
+    const own = m.user_id === state.me.id;
+    const chat = state.chats.find((c) => c.id === m.chat_id);
+    const direct = !chat || chat.type === "direct";
+    const allBtn = sheet.querySelector('[data-del="all"]');
+    allBtn.classList.toggle("hidden", !own);
+    allBtn.textContent = direct ? "🗑 Удалить у обоих" : "🗑 Удалить у всех";
+    const sub = $("#msg-delete-sub");
+    if (sub) {
+      sub.textContent = own
+        ? (direct ? "У обоих — сообщение исчезнет и у собеседника. У себя — останется только у него."
+                  : "У всех — сообщение исчезнет у всех участников группы. У себя — увидишь только ты.")
+        : "Чужое сообщение можно убрать только у себя — у остальных оно останется.";
+    }
+    sheet.classList.remove("hidden");
+  }
+
+  function closeDeleteMessage() {
+    $("#msg-delete")?.classList.add("hidden");
+    deleteMessageTarget = null;
+  }
+
+  $("#msg-delete")?.addEventListener("click", (e) => {
+    if (e.target.id === "msg-delete") { closeDeleteMessage(); return; }
+    const btn = e.target.closest("[data-del]");
+    if (!btn || !deleteMessageTarget) return;
+    const m = deleteMessageTarget;
+    const scope = btn.dataset.del;
+    closeDeleteMessage();
+    if (scope === "me" || scope === "all") deleteMessage(m, scope);
+  });
+
+  // Разделитель дня без единого сообщения под ним больше не нужен.
+  function tidyDaySeps(box) {
+    box.querySelectorAll(".day-sep").forEach((sep) => {
+      let el = sep.nextElementSibling;
+      let hasMessage = false;
+      while (el && !el.classList.contains("day-sep")) {
+        if (el.classList.contains("msg")) { hasMessage = true; break; }
+        el = el.nextElementSibling;
+      }
+      if (!hasMessage) sep.remove();
+    });
+  }
+
+  function removeMessageNode(id) {
+    const box = $("#messages");
+    if (!box) return;
+    box.querySelectorAll(`.msg[data-id="${Number(id)}"]`).forEach((el) => el.remove());
+    tidyDaySeps(box);
+  }
+
+  function forgetCachedMessage(chatId, id) {
+    const cached = cacheGet(K.msgs(chatId));
+    if (Array.isArray(cached)) cacheSet(K.msgs(chatId), cached.filter((x) => x.id !== id));
+  }
+
+  async function deleteMessage(m, scope) {
+    try {
+      await api(`/api/chats/${m.chat_id}/messages/${m.id}?scope=${scope}`, { method: "DELETE" });
+      removeMessageNode(m.id);
+      forgetCachedMessage(m.chat_id, m.id);
+      if (state.replyTo && state.replyTo.id === m.id) { state.replyTo = null; paintComposerPreview(); }
+      toast(scope === "all" ? "Сообщение удалено у всех" : "Сообщение удалено у тебя");
+      await reloadChats();
+    } catch (err) {
+      toast(err.message || "Не удалось удалить сообщение");
+    }
+  }
+
+  async function reloadChats() {
+    try {
+      const chats = await api("/api/chats");
+      if (!Array.isArray(chats)) return;
+      state.chats = chats;
+      cacheSet(K.chats, chats);
+      renderChatList();
+    } catch (_) {}
+  }
+
+  /* ---- удаление чата: у себя или у обоих (у собеседника) ---- */
+
+  let chatActionTarget = null;
+
+  function openChatActions(chat) {
+    const sheet = $("#chat-actions");
+    if (!sheet) return;
+    chatActionTarget = chat;
+    const direct = chat.type === "direct";
+    const title = direct ? (otherMember(chat)?.display_name || "Чат") : (chat.title || "Группа");
+    const head = $("#chat-actions-title");
+    if (head) head.textContent = title;
+    const allBtn = sheet.querySelector('[data-chat-act="delete-all"]');
+    const canAll = direct || chat.created_by === state.me.id;
+    allBtn.classList.toggle("hidden", !canAll);
+    allBtn.textContent = direct ? "🗑 Удалить у меня и у собеседника" : "🗑 Удалить у всех";
+    const meBtn = sheet.querySelector('[data-chat-act="delete-me"]');
+    if (meBtn) meBtn.textContent = direct ? "👤 Удалить только у меня" : "👤 Удалить только у себя";
+    sheet.classList.remove("hidden");
+  }
+
+  function closeChatActions() {
+    $("#chat-actions")?.classList.add("hidden");
+    chatActionTarget = null;
+  }
+
+  $("#chat-actions")?.addEventListener("click", (e) => {
+    if (e.target.id === "chat-actions") { closeChatActions(); return; }
+    const btn = e.target.closest("[data-chat-act]");
+    if (!btn || !chatActionTarget) return;
+    const chat = chatActionTarget;
+    const act = btn.dataset.chatAct;
+    closeChatActions();
+    if (act === "delete-me") deleteChat(chat, "me");
+    else if (act === "delete-all") deleteChat(chat, "all");
+  });
+
+  // Пустая панель чата — как до выбора чата (после удаления открытого чата).
+  function showEmptyPane() {
+    const pane = $("#chat-pane");
+    if (!pane) return;
+    releaseScrollPin(false);
+    pane.classList.remove("open");
+    pane.classList.add("empty");
+    $("#chat-view")?.classList.add("hidden");
+    if (!document.querySelector("#empty-state")) {
+      const empty = document.createElement("div");
+      empty.className = "empty-state";
+      empty.id = "empty-state";
+      empty.innerHTML = '<div class="empty-icon">♠</div><p>Выбери чат слева или найди друга через поиск</p>';
+      pane.insertBefore(empty, pane.firstChild);
+    }
+    state.activeId = null;
+    renderChatList();
+  }
+
+  async function deleteChat(chat, scope) {
+    try {
+      await api(`/api/chats/${chat.id}?scope=${scope}`, { method: "DELETE" });
+      state.chats = state.chats.filter((c) => c.id !== chat.id);
+      cacheSet(K.chats, state.chats);
+      if (scope === "me") {
+        try { localStorage.removeItem(K.msgs(chat.id)); localStorage.removeItem(K.pos(chat.id)); } catch (_) {}
+      }
+      if (state.activeId === chat.id) showEmptyPane();
+      renderChatList();
+      const direct = chat.type === "direct";
+      toast(scope === "all" ? (direct ? "Чат удалён у тебя и у собеседника" : "Чат удалён у всех")
+                            : "Чат удалён у тебя");
+    } catch (err) {
+      toast(err.message || "Не удалось удалить чат");
+    }
   }
 
   let lightboxMedia = null;
@@ -1219,6 +1406,16 @@
         if (msg.user_id !== state.me.id) markRead(msg.chat_id, msg.id);
         clearTyping(msg.chat_id);
       }
+      renderChatList();
+    } else if (data.type === "message_deleted") {
+      if (data.chat_id === state.activeId) removeMessageNode(data.message_id);
+      forgetCachedMessage(data.chat_id, data.message_id);
+      if (state.replyTo && state.replyTo.id === data.message_id) { state.replyTo = null; paintComposerPreview(); }
+      reloadChats();
+    } else if (data.type === "chat_deleted") {
+      state.chats = state.chats.filter((c) => c.id !== data.chat_id);
+      cacheSet(K.chats, state.chats);
+      if (state.activeId === data.chat_id) showEmptyPane();
       renderChatList();
     } else if (data.type === "chat_upsert") {
       upsertChat(data.chat);
