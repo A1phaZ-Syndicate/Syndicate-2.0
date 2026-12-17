@@ -3,7 +3,7 @@
   "use strict";
 
   const $ = (sel) => document.querySelector(sel);
-  const APP_VERSION = "6.15";
+  const APP_VERSION = "6.16";
   window.__syndicateVersion = APP_VERSION;
 
   // Страница могла прийти из старого кеша (service worker отдаёт её из кеша) и
@@ -1014,6 +1014,16 @@
     else if (act === "delete-all") deleteChat(chat, "all");
   });
 
+  // Выйти из чата — назад к списку чатов (как кнопка «Назад»). true — чат был открыт и закрыт.
+  // Зовётся кнопкой «✕ Выйти» в шапке чата, стрелкой ‹ на телефоне и системной кнопкой
+  // «Назад» Android (window.syndicateBack, см. конец файла).
+  function closeChat() {
+    if (!state.activeId) return false;
+    saveScroll(); // запомнить, где читали, — при следующем открытии вернёмся туда же
+    showEmptyPane();
+    return true;
+  }
+
   // Пустая панель чата — как до выбора чата (после удаления открытого чата).
   function showEmptyPane() {
     const pane = $("#chat-pane");
@@ -1276,13 +1286,8 @@
     state.ws.send(JSON.stringify({ type: "typing", chat_id: state.activeId }));
   });
 
-  $("#btn-back").addEventListener("click", () => {
-    saveScroll();
-    releaseScrollPin(false);
-    $("#chat-pane").classList.remove("open");
-    state.activeId = null;
-    renderChatList();
-  });
+  $("#btn-back").addEventListener("click", closeChat);
+  $("#btn-leave-chat")?.addEventListener("click", closeChat);
 
   async function markRead(chatId, lastId) {
     if (!lastId) return;
@@ -2045,6 +2050,21 @@
       bootRetryTimer = setTimeout(bootWithRetry, 3000);
     });
   }
+
+  // Системная кнопка «Назад» Android: MainActivity.onBackPressed() спрашивает у страницы
+  // window.syndicateBack(). Закрываем по одному верхнее окно (фото → меню → окна → чат),
+  // а когда закрывать нечего — возвращаем false, и оболочка сворачивает приложение.
+  window.syndicateBack = function () {
+    const shown = (sel) => { const el = $(sel); return !!el && !el.classList.contains("hidden"); };
+    if (shown("#lightbox")) { closeLightbox(); return true; }
+    if (shown("#msg-actions")) { closeMessageActions(); return true; }
+    if (shown("#msg-delete")) { closeDeleteMessage(); return true; }
+    if (shown("#chat-actions")) { closeChatActions(); return true; }
+    if (shown("#forward-modal")) { $("#forward-modal").classList.add("hidden"); return true; }
+    if (shown("#modal")) { $("#modal").classList.add("hidden"); return true; }
+    if (shown("#attach-menu")) { $("#attach-menu").classList.add("hidden"); return true; }
+    return closeChat(); // false — чат не открыт, предыдущего окна нет
+  };
 
   window.addEventListener("online", () => {
     if (state.token) bootWithRetry();

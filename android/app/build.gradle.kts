@@ -38,7 +38,7 @@ android {
         minSdk = 24
         targetSdk = 34
         versionCode = nextVersionCode
-        versionName = "1.4"
+        versionName = "1.5"
     }
 
     signingConfigs {

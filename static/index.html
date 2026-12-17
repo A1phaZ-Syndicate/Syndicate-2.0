@@ -12,7 +12,7 @@
 <meta name="apple-mobile-web-app-title" content="Синдикат">
 <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
 <link rel="icon" href="/static/icons/icon-32.png">
-<link rel="stylesheet" href="/static/style.css?v=6.15">
+<link rel="stylesheet" href="/static/style.css?v=6.16">
 </head>
 <body>
 
@@ -80,6 +80,8 @@
           <div id="chat-title" class="chat-title">…</div>
           <div id="chat-subtitle" class="chat-subtitle"></div>
         </div>
+        <!-- Выйти из чата — назад к списку чатов. На Android то же делает системная кнопка «Назад». -->
+        <button type="button" id="btn-leave-chat" class="chat-leave" title="Выйти из чата" aria-label="Выйти из чата">✕ Выйти</button>
       </header>
 
       <div id="messages" class="messages"></div>
@@ -183,6 +185,6 @@
   <button id="install-close" class="install-close" title="Скрыть">✕</button>
 </div>
 
-<script src="/static/app.js?v=6.15"></script>
+<script src="/static/app.js?v=6.16"></script>
 </body>
 </html>

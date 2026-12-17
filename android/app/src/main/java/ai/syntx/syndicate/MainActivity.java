@@ -796,11 +796,27 @@ public class MainActivity extends Activity {
 
     @Override
     public void onBackPressed() {
-        if (web != null && web.canGoBack()) {
-            web.goBack();
+        if (web == null) {
+            super.onBackPressed();
             return;
         }
-        super.onBackPressed();
+        // Кнопка «Назад» должна вести на предыдущий экран приложения, а не сворачивать его.
+        // Спрашиваем страницу: есть ли что закрыть (фото, меню, окно, открытый чат)?
+        // true — страница сама вернулась на предыдущий экран, остаёмся в приложении.
+        // false — предыдущего экрана нет: сворачиваем приложение, как раньше.
+        web.evaluateJavascript(
+            "(function(){try{return !!(window.syndicateBack && window.syndicateBack());}catch(e){return false;}})()",
+            new ValueCallback<String>() {
+                @Override
+                public void onReceiveValue(String value) {
+                    if ("true".equals(value)) return;
+                    if (web != null && web.canGoBack()) {
+                        web.goBack();
+                        return;
+                    }
+                    MainActivity.super.onBackPressed();
+                }
+            });
     }
 
     @Override

@@ -97,6 +97,19 @@ const click = (el) => el.dispatchEvent(new window.MouseEvent('click', { bubbles:
   await wait(60);
   res.push(['статус стал "был(а)"', doc.querySelector('#chat-subtitle').textContent.startsWith('был')]);
 
+  // Выйти из чата и системная кнопка «Назад» Android (window.syndicateBack).
+  res.push(['кнопка «Выйти из чата» есть в шапке чата', !!doc.querySelector('#btn-leave-chat')]);
+  doc.querySelector('#msg-actions').classList.remove('hidden');
+  res.push(['«Назад» сначала закрывает верхнее окно (меню сообщения)', window.syndicateBack() === true && doc.querySelector('#msg-actions').classList.contains('hidden') && doc.querySelector('#chat-pane').classList.contains('open')]);
+  res.push(['«Назад» в открытом чате ведёт к списку чатов', window.syndicateBack() === true && !doc.querySelector('#chat-pane').classList.contains('open') && doc.querySelector('#chat-pane').classList.contains('empty')]);
+  res.push(['«Назад» в списке чатов не перехватывается — приложение свернётся', window.syndicateBack() === false]);
+  click(doc.querySelector('#chat-list .row'));
+  await wait(130);
+  res.push(['чат снова открыт', doc.querySelector('#chat-pane').classList.contains('open')]);
+  click(doc.querySelector('#btn-leave-chat'));
+  await wait(60);
+  res.push(['кнопка «✕ Выйти» закрывает чат', doc.querySelector('#chat-pane').classList.contains('empty') && !doc.querySelector('#chat-pane').classList.contains('open')]);
+
   const ev = new window.Event('beforeinstallprompt');
   ev.preventDefault = () => {};
   let prompted = false;
