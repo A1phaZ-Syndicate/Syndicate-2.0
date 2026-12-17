@@ -9,8 +9,8 @@ jobs:
   apk:
     runs-on: ubuntu-latest
     env:
-      # Номер запуска GitHub Actions. Из него gradle делает versionCode,
-      # чтобы каждая новая сборка была «новее» предыдущей и вставала поверх.
+      # Номер запуска GitHub Actions — одно из слагаемых versionCode (второе — время сборки,
+      # см. android/app/build.gradle.kts): код версии обязан расти, иначе Android не обновит приложение.
       BUILD_NUMBER: ${{ github.run_number }}
     steps:
       - name: Забрать код
@@ -31,15 +31,25 @@ jobs:
         working-directory: android
         run: gradle assembleDebug --no-daemon --stacktrace
 
-      - name: Показать версию и подпись
+      - name: Проверить подпись и версию APK
         working-directory: android
         run: |
-          ls -l app/build/outputs/apk/debug/app-debug.apk
-          if [ -f syndicate-release.jks ]; then
-            echo "Ключ подписи на месте"
-          else
-            echo "ВНИМАНИЕ: android/syndicate-release.jks не найден — APK будет подписан случайным ключом, обновление поверх не встанет"
+          APK=app/build/outputs/apk/debug/app-debug.apk
+          ls -l "$APK"
+          # Отпечаток постоянного ключа android/syndicate-release.jks (SHA-256).
+          # Если APK подписан другим ключом — он встанет только через удаление приложения,
+          # поэтому такую сборку не отдаём: пусть сразу будет видно, что ключ пропал.
+          EXPECTED=0e34d05597cc19abc86a678fa83298120688231ee06f9cc578d2e479712ab980
+          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -1)
+          CERTS=$("$APKSIGNER" verify --print-certs "$APK")
+          echo "$CERTS"
+          if ! echo "$CERTS" | grep -qi "$EXPECTED"; then
+            echo "::error::APK подписан не ключом android/syndicate-release.jks — обновление поверх не встанет. Ключ потерян или подменён."
+            exit 1
           fi
+          echo "Подпись наша: $EXPECTED"
+          APKTOOL=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 2>/dev/null | sort -V | tail -1)
+          if [ -n "$APKTOOL" ]; then "$APKTOOL" dump badging "$APK" | grep -E "^package:" || true; fi
 
       - name: Выложить готовый файл
         uses: actions/upload-artifact@v4
