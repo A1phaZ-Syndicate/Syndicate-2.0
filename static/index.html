@@ -12,7 +12,7 @@
 <meta name="apple-mobile-web-app-title" content="Синдикат">
 <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
 <link rel="icon" href="/static/icons/icon-32.png">
-<link rel="stylesheet" href="/static/style.css">
+<link rel="stylesheet" href="/static/style.css?v=6.14">
 </head>
 <body>
 
@@ -41,7 +41,7 @@
   <aside id="sidebar">
     <header class="side-head">
       <div class="me">
-        <div class="avatar" id="me-avatar">?</div>
+        <div class="avatar" id="me-avatar" title="Сменить фото профиля" role="button">?</div>
         <div class="me-text">
           <div id="me-name" class="me-name">…</div>
           <div id="me-status" class="me-status">в сети</div>
@@ -54,7 +54,7 @@
     </header>
 
     <div class="search-wrap">
-      <input id="search" placeholder="Поиск людей или логина">
+      <input id="search" placeholder="Найти человека: имя или логин">
     </div>
 
     <div id="people" class="people hidden"></div>
@@ -86,7 +86,15 @@
       <div id="typing" class="typing-line"></div>
 
       <div class="composer">
+        <div id="composer-preview" class="composer-preview hidden"></div>
+        <div id="attach-menu" class="attach-menu hidden">
+          <button type="button" id="attach-photo" class="attach-item">🖼 Фото</button>
+          <button type="button" id="attach-file" class="attach-item">📄 Файл</button>
+        </div>
         <form id="composer-form">
+          <button type="button" id="composer-photo" class="composer-photo" title="Прикрепить фото или файл">📎</button>
+          <input type="file" id="composer-file" accept="image/*" class="hidden">
+          <input type="file" id="composer-anyfile" class="hidden">
           <input id="composer-input" placeholder="Написать сообщение…" autocomplete="off" maxlength="4000">
           <button type="submit" class="send" title="Отправить">➤</button>
         </form>
@@ -99,7 +107,8 @@
   <div class="modal-card">
     <h2>Новый чат</h2>
     <input id="group-title" placeholder="Название группы">
-    <div class="modal-sub">Отметь участников</div>
+    <div class="modal-sub">Отметь участников <span id="group-count" class="modal-count"></span></div>
+    <input id="group-search" class="modal-search" placeholder="Найти по имени или логину" autocomplete="off">
     <div id="modal-people" class="modal-people"></div>
     <div class="modal-actions">
       <button id="modal-cancel" class="ghost">Отмена</button>
@@ -108,6 +117,39 @@
     <div id="modal-error" class="error"></div>
   </div>
 </div>
+
+<div id="lightbox" class="lightbox hidden">
+  <img id="lightbox-img" src="" alt="Фото">
+  <div id="lightbox-actions" class="lightbox-actions">
+    <button id="lightbox-save" class="lightbox-btn" title="Сохранить фото">⬇ Сохранить</button>
+    <button id="lightbox-forward" class="lightbox-btn" title="Переслать">↪ Переслать</button>
+  </div>
+  <button id="lightbox-close" class="lightbox-close" title="Закрыть">✕</button>
+</div>
+
+<div id="forward-modal" class="modal hidden">
+  <div class="modal-card">
+    <h2>Переслать</h2>
+    <div class="modal-sub">Выбери чат</div>
+    <div id="forward-list" class="modal-people"></div>
+    <div class="modal-actions">
+      <button id="forward-cancel" class="ghost">Отмена</button>
+    </div>
+    <div id="forward-error" class="error"></div>
+  </div>
+</div>
+
+<div id="msg-actions" class="sheet hidden">
+  <div class="sheet-card">
+    <button type="button" class="sheet-item" data-act="reply">↩ Ответить</button>
+    <button type="button" class="sheet-item" data-act="forward">↪ Переслать</button>
+    <button type="button" class="sheet-item" data-act="save">⬇ Сохранить</button>
+    <button type="button" class="sheet-item" data-act="copy">⧉ Копировать текст</button>
+    <button type="button" class="sheet-item sheet-cancel" data-act="cancel">Отмена</button>
+  </div>
+</div>
+
+<div id="toast" class="toast hidden"></div>
 
 <div id="install-banner" class="install-banner hidden">
   <div class="install-text">
@@ -118,6 +160,6 @@
   <button id="install-close" class="install-close" title="Скрыть">✕</button>
 </div>
 
-<script src="/static/app.js"></script>
+<script src="/static/app.js?v=6.14"></script>
 </body>
 </html>

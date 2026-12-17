@@ -13,9 +13,12 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
+import shutil
 import sqlite3
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -23,7 +26,8 @@ import urllib.request
 from contextlib import closing
 from typing import List, Optional
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -33,25 +37,59 @@ DB_PATH = os.environ.get("DB_PATH", os.path.join(BASE_DIR, "messenger.db"))
 STATIC_DIR = os.path.join(BASE_DIR, "static")
 TOKEN_TTL = 60 * 60 * 24 * 60  # 60 дней
 PERSISTENT_ROOT = "/data"
+# Аватары лежат рядом с базой: на Amvera это /data/avatars, локально — рядом с messenger.db.
+AVATAR_DIR = os.path.join(os.path.dirname(os.path.abspath(DB_PATH)), "avatars")
+# Фото из переписки лежат рядом: /data/media/<id>.img
+MEDIA_DIR = os.path.join(os.path.dirname(os.path.abspath(DB_PATH)), "media")
+MAX_IMAGE_BYTES = 3 * 1024 * 1024
+# Файлы (документы, архивы, видео…) шлём как есть; фото по-прежнему сжимаются в браузере.
+MAX_FILE_BYTES = 20 * 1024 * 1024
 
 
 # ---------------------------------------------------------------- конфигурация
 
 def _load_secret() -> bytes:
+    """Соль для токенов входа.
+
+    Лежит рядом с базой: на Amvera это /data/.secret — на постоянном диске.
+    В папке с кодом (/app) соль терялась при каждой пересборке и перезапуске
+    контейнера, и все входы слетали. Если рядом с кодом остался старый .secret,
+    забираем его себе — тогда после обновления старые входы ещё живы.
+    """
     env = os.environ.get("SECRET_KEY")
     if env:
         return env.encode()
-    path = os.path.join(BASE_DIR, ".secret")
+    folder = os.path.dirname(os.path.abspath(DB_PATH))
+    path = os.path.join(folder, ".secret")
+    legacy = os.path.join(BASE_DIR, ".secret")
     if os.path.exists(path):
         with open(path, "rb") as f:
             return f.read()
+    if os.path.exists(legacy) and os.path.abspath(legacy) != os.path.abspath(path):
+        try:
+            with open(legacy, "rb") as f:
+                old = f.read()
+            os.makedirs(folder, exist_ok=True)
+            with open(path, "wb") as f:
+                f.write(old)
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+            return old
+        except OSError:
+            pass
     value = secrets.token_bytes(32)
-    with open(path, "wb") as f:
-        f.write(value)
     try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
+        os.makedirs(folder, exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(value)
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+    except OSError as exc:
+        print(f"[вход] не удалось сохранить .secret в {folder}: {exc}", flush=True)
     return value
 
 
@@ -79,11 +117,44 @@ def announce_storage() -> None:
         print("=" * 68, flush=True)
 
 
+# Соединения живут, пока жив поток: на постоянном диске /data каждое новое
+# подключение к SQLite стоит около секунды (чтение страниц по сети), а закрытие
+# последнего соединения в WAL делает чекпойнт и удаляет -wal/-shm файлы. Из-за
+# этого один запрос /api/me занимал 1 с, а отправка сообщения — 4–6 секунд.
+# Теперь у каждого потока своё соединение, оно не закрывается и держит страницы
+# базы в кеше (cache_size ниже).
+_tls = threading.local()
+_want_journal_memory = False
+
+
+class _KeepOpenConnection(sqlite3.Connection):
+    """close() ничего не делает: соединение принадлежит потоку и живёт дальше."""
+
+    def close(self):  # noqa: D401
+        pass
+
+
 def db() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH)
+    """Соединение с базой — одно на поток, с прогретым кешем страниц."""
+    conn = getattr(_tls, "conn", None)
+    if conn is not None and getattr(_tls, "conn_path", None) == DB_PATH:
+        return conn
+    conn = sqlite3.connect(DB_PATH, timeout=10, check_same_thread=False,
+                           factory=_KeepOpenConnection)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=5000")
+    conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA cache_size=-16000")  # 16 МБ кеша страниц
+    conn.execute("PRAGMA temp_store=MEMORY")
+    if _want_journal_memory:
+        # WAL на этом диске не заработал — журнал в памяти (см. init_db).
+        try:
+            conn.execute("PRAGMA journal_mode=MEMORY")
+        except sqlite3.Error:
+            pass
+    _tls.conn = conn
+    _tls.conn_path = DB_PATH
     return conn
 
 
@@ -95,7 +166,8 @@ CREATE TABLE IF NOT EXISTS users (
     password_hash TEXT NOT NULL,
     avatar_color  TEXT NOT NULL,
     created_at    INTEGER NOT NULL,
-    last_seen     INTEGER NOT NULL DEFAULT 0
+    last_seen     INTEGER NOT NULL DEFAULT 0,
+    avatar_ver    INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS chats (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -118,7 +190,10 @@ CREATE TABLE IF NOT EXISTS messages (
     chat_id    INTEGER NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
     user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     text       TEXT NOT NULL,
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    reply_to   INTEGER,
+    media_id   TEXT,
+    forward_from TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_messages_chat ON messages(chat_id, id);
 CREATE INDEX IF NOT EXISTS idx_members_user ON chat_members(user_id);
@@ -144,6 +219,18 @@ CREATE TABLE IF NOT EXISTS fcm_tokens (
     updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_fcm_user ON fcm_tokens(user_id);
+CREATE TABLE IF NOT EXISTS media (
+    id         TEXT PRIMARY KEY,
+    chat_id    INTEGER NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    mime       TEXT NOT NULL,
+    width      INTEGER NOT NULL DEFAULT 0,
+    height     INTEGER NOT NULL DEFAULT 0,
+    size       INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    name       TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_media_chat ON media(chat_id);
 """
 
 PALETTE = ["#e17076", "#7bc862", "#e5ca77", "#65aadd", "#a695e7",
@@ -151,14 +238,53 @@ PALETTE = ["#e17076", "#7bc862", "#e5ca77", "#65aadd", "#a695e7",
 
 
 def init_db() -> None:
+    global _want_journal_memory
     folder = os.path.dirname(DB_PATH)
     if folder and not os.path.isdir(folder):
         try:
             os.makedirs(folder, exist_ok=True)
         except OSError as exc:
             print(f"[база] не удалось создать папку {folder}: {exc}", flush=True)
+    with closing(db()) as conn:
+        try:
+            # Быстрый параллельный доступ; один раз на базу (режим хранится в заголовке файла).
+            mode = str(conn.execute("PRAGMA journal_mode=WAL").fetchone()[0]).lower()
+        except sqlite3.Error:
+            mode = ""
+        if mode != "wal":
+            # На сетевом диске /data WAL может не включиться (общий -shm файл).
+            # В обычном журнале каждая запись делает несколько fsync — это секунды.
+            # Журнал в памяти: запись без диска; незавершённая транзакция при
+            # аварийном отключении контейнера может повредить базу — но база
+            # лежит на /data и переживает обычные перезапуски.
+            _want_journal_memory = True
+            try:
+                conn.execute("PRAGMA journal_mode=MEMORY")
+                print("[база] WAL не включился на этом диске — журнал в памяти "
+                      "(запись быстрая)", flush=True)
+            except sqlite3.Error as exc:
+                print(f"[база] журнал не переключить: {exc}", flush=True)
     with closing(db()) as conn, conn:
         conn.executescript(SCHEMA)
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
+        if "avatar_ver" not in cols:
+            conn.execute("ALTER TABLE users ADD COLUMN avatar_ver INTEGER NOT NULL DEFAULT 0")
+        mcols = {r["name"] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
+        if "reply_to" not in mcols:
+            conn.execute("ALTER TABLE messages ADD COLUMN reply_to INTEGER")
+        if "media_id" not in mcols:
+            conn.execute("ALTER TABLE messages ADD COLUMN media_id TEXT")
+        if "forward_from" not in mcols:
+            conn.execute("ALTER TABLE messages ADD COLUMN forward_from TEXT")
+        # имя файла (у старых фото его нет — фото называем сами при сохранении)
+        dcols = {r["name"] for r in conn.execute("PRAGMA table_info(media)").fetchall()}
+        if "name" not in dcols:
+            conn.execute("ALTER TABLE media ADD COLUMN name TEXT")
+    for folder, label in ((AVATAR_DIR, "аватары"), (MEDIA_DIR, "фото")):
+        try:
+            os.makedirs(folder, exist_ok=True)
+        except OSError as exc:
+            print(f"[{label}] не удалось создать папку {folder}: {exc}", flush=True)
     announce_storage()
 
 
@@ -235,10 +361,19 @@ def current_user(authorization: Optional[str] = Header(None),
 class Hub:
     def __init__(self) -> None:
         self.sockets: dict[int, set[WebSocket]] = {}
+        # Когда от клиента последний раз что-то пришло (ping раз в 20 с).
+        # Сокет в списке — ещё не значит «в сети»: телефон мог уснуть, а соединение
+        # на сервере так и висит. Тогда push (FCM) обязан уйти, иначе сообщение
+        # «застрянет» до пробуждения телефона.
+        self.last_activity: dict[int, float] = {}
 
     async def connect(self, user_id: int, ws: WebSocket) -> None:
         await ws.accept()
         self.sockets.setdefault(user_id, set()).add(ws)
+        self.last_activity[user_id] = time.time()
+
+    def touch(self, user_id: int) -> None:
+        self.last_activity[user_id] = time.time()
 
     def disconnect(self, user_id: int, ws: WebSocket) -> None:
         group = self.sockets.get(user_id)
@@ -250,20 +385,31 @@ class Hub:
     def online(self, user_id: int) -> bool:
         return bool(self.sockets.get(user_id))
 
+    def active(self, user_id: int, ttl: float = 45.0) -> bool:
+        """Связь реально живая: есть сокет и клиент недавно подал голос (ping)."""
+        if not self.sockets.get(user_id):
+            return False
+        return time.time() - self.last_activity.get(user_id, 0.0) < ttl
+
     async def send(self, user_id: int, payload: dict) -> None:
-        for ws in list(self.sockets.get(user_id, ())):
+        # Один залипший сокет не должен задерживать остальных: шлём параллельно
+        # и с ограничением по времени.
+        async def one(ws):
             try:
-                await ws.send_json(payload)
+                await asyncio.wait_for(ws.send_json(payload), 3)
             except Exception:
                 self.disconnect(user_id, ws)
 
+        group = list(self.sockets.get(user_id, ()))
+        if group:
+            await asyncio.gather(*(one(ws) for ws in group))
+
     async def broadcast(self, user_ids, payload: dict) -> None:
-        seen = set()
+        seen = []
         for uid in user_ids:
-            if uid in seen:
-                continue
-            seen.add(uid)
-            await self.send(uid, payload)
+            if uid not in seen:
+                seen.append(uid)
+        await asyncio.gather(*(self.send(uid, payload) for uid in seen))
 
 
 hub = Hub()
@@ -335,7 +481,7 @@ def _send_one(sub: sqlite3.Row, payload: dict):
             data=json.dumps(payload, ensure_ascii=False),
             vapid_private_key=VAPID_PRIVATE,
             vapid_claims={"sub": VAPID_SUBJECT},
-            timeout=10,
+            timeout=6,
         )
         return True
     except WebPushException as exc:
@@ -450,7 +596,7 @@ def _fcm_access_token() -> Optional[str]:
     }).encode()
     request = urllib.request.Request(endpoint, data=body, method="POST")
     request.add_header("Content-Type", "application/x-www-form-urlencoded")
-    with urllib.request.urlopen(request, timeout=20) as response:
+    with urllib.request.urlopen(request, timeout=8) as response:
         data = json.loads(response.read())
     _fcm_cache["token"] = data["access_token"]
     _fcm_cache["exp"] = now + int(data.get("expires_in", 3600))
@@ -458,11 +604,12 @@ def _fcm_access_token() -> Optional[str]:
 
 
 def _fcm_send_one(device_token: str, title: str, body: str,
-                  url: str, tag: str) -> str:
-    """Возвращает ok / gone (устройство больше не существует) / fail."""
+                  url: str, tag: str):
+    """Возвращает пару: статус и подробность для журнала.
+    Статус: ok / gone (устройство больше не существует) / fail."""
     access = _fcm_access_token()
     if not access:
-        return "fail"
+        return "fail", "Google не выдал ключ доступа — проверьте ключ Firebase"
     message = {
         "message": {
             "token": device_token,
@@ -485,28 +632,44 @@ def _fcm_send_one(device_token: str, title: str, body: str,
     request.add_header("Authorization", f"Bearer {access}")
     request.add_header("Content-Type", "application/json")
     try:
-        with urllib.request.urlopen(request, timeout=15) as response:
-            return "ok" if response.status == 200 else "fail"
+        with urllib.request.urlopen(request, timeout=8) as response:
+            if response.status == 200:
+                return "ok", ""
+            return "fail", f"FCM ответил кодом {response.status}"
     except urllib.error.HTTPError as exc:
         text = exc.read().decode("utf-8", "replace")
+        message = text
+        try:
+            message = json.loads(text).get("error", {}).get("message", text)
+        except Exception:
+            pass
         if "UNREGISTERED" in text or exc.code == 404:
-            return "gone"
+            return "gone", "токен устарел: устройство переустановлено или данные приложения очищены"
         if exc.code == 401:
             _fcm_cache["token"] = None
-        return "fail"
-    except Exception:
-        return "fail"
+            return "fail", "Google не принял ключ доступа — перезапустите приложение"
+        if "not a valid FCM registration token" in text:
+            return "fail", "FCM не признал токен устройства — откройте приложение и войдите заново"
+        if "has not been used in project" in text or "apiKey" in text or "PERMISSION_DENIED" in text:
+            return "fail", "В проекте Firebase не включён FCM API или ключ не от того проекта"
+        return "fail", f"FCM отказал ({exc.code}): {message[:160]}"
+    except Exception as exc:
+        return "fail", f"нет связи с FCM: {exc}"
 
 
-async def fcm_users(user_ids, payload, exclude: Optional[int] = None) -> int:
-    """Разослать FCM на телефоны. payload — словарь или функция(uid) -> словарь."""
+async def fcm_users(user_ids, payload, exclude: Optional[int] = None,
+                    force: bool = False) -> int:
+    """Разослать FCM на телефоны. payload — словарь или функция(uid) -> словарь.
+    force=True — не пропускать тех, кто сейчас в сети (так работает только
+    проверка канала: иначе её нельзя выполнить из открытого браузера)."""
     if not FCM_SA:
         return 0
     ids = [u for u in dict.fromkeys(user_ids) if u != exclude]
     if not ids:
         return 0
-    if FCM_SKIP_WHEN_ONLINE:
-        ids = [u for u in ids if not hub.online(u)]
+    if FCM_SKIP_WHEN_ONLINE and not force:
+        # «В сети» — только если от клиента недавно был ping (см. Hub.active).
+        ids = [u for u in ids if not hub.active(u)]
     if not ids:
         return 0
     marks = ",".join("?" * len(ids))
@@ -515,21 +678,25 @@ async def fcm_users(user_ids, payload, exclude: Optional[int] = None) -> int:
             f"SELECT * FROM fcm_tokens WHERE user_id IN ({marks})", ids).fetchall()
     if not rows:
         return 0
-    dead, sent = [], 0
+    jobs = []
     for row in rows:
         body = payload(row["user_id"]) if callable(payload) else payload
         if not body:
             continue
-        result = await asyncio.to_thread(
-            _fcm_send_one, row["token"],
+        jobs.append((row["token"], body))
+    if not jobs:
+        return 0
+    # Все устройства разом, а не по очереди: одно недоступное больше не держит остальные.
+    results = await asyncio.gather(*(
+        asyncio.to_thread(
+            _fcm_send_one, token,
             str(body.get("title") or "Синдикат"),
             str(body.get("body") or ""),
             str(body.get("url") or "/"),
             str(body.get("tag") or "syndicate"))
-        if result == "gone":
-            dead.append(row["token"])
-        elif result == "ok":
-            sent += 1
+        for token, body in jobs))
+    dead = [token for (token, _body), (result, _detail) in zip(jobs, results) if result == "gone"]
+    sent = sum(1 for result, _detail in results if result == "ok")
     if dead:
         with closing(db()) as conn, conn:
             conn.executemany("DELETE FROM fcm_tokens WHERE token = ?", [(d,) for d in dead])
@@ -539,16 +706,40 @@ async def fcm_users(user_ids, payload, exclude: Optional[int] = None) -> int:
 async def push_users(user_ids, payload, exclude: Optional[int] = None) -> int:
     """Единая точка: браузерные подписки (Web Push) плюс телефоны (FCM).
     Каждый канал молча выключается, если не настроен."""
+    # Браузеры и телефоны — параллельно: веб-push больше не ждёт FCM и наоборот.
+    web, fcm = await asyncio.gather(
+        _webpush_users(user_ids, payload, exclude),
+        fcm_users(user_ids, payload, exclude),
+        return_exceptions=True)
     sent = 0
-    try:
-        sent += await _webpush_users(user_ids, payload, exclude)
-    except Exception as exc:
-        print(f"[push] webpush: {exc}", flush=True)
-    try:
-        sent += await fcm_users(user_ids, payload, exclude)
-    except Exception as exc:
-        print(f"[fcm] отправка: {exc}", flush=True)
+    for name, part in (("webpush", web), ("fcm", fcm)):
+        if isinstance(part, Exception):
+            print(f"[push] {name}: {part}", flush=True)
+        else:
+            sent += part
     return sent
+
+
+_push_tasks: set = set()
+
+
+async def _push_users_safe(user_ids, payload, exclude: Optional[int] = None) -> None:
+    try:
+        await push_users(user_ids, payload, exclude=exclude)
+    except Exception as exc:
+        print(f"[push] фоновая отправка: {exc}", flush=True)
+
+
+def push_soon(user_ids, payload, exclude: Optional[int] = None) -> None:
+    """Уведомления — в фон. Ответ на сообщение не ждёт браузерные push-сервисы и FCM
+    (там таймауты по 6–8 с на каждый сервис/устройство; на мобильной сети это и была
+    «долгая отправка»). Получателю в чате сообщение уже ушло по WebSocket выше."""
+    try:
+        task = asyncio.create_task(_push_users_safe(list(user_ids), payload, exclude=exclude))
+    except RuntimeError:
+        return
+    _push_tasks.add(task)
+    task.add_done_callback(_push_tasks.discard)
 
 
 # ---------------------------------------------------------------- схемы
@@ -565,7 +756,11 @@ class LoginIn(BaseModel):
 
 
 class MessageIn(BaseModel):
-    text: str = Field(min_length=1, max_length=4000)
+    text: str = Field(default="", max_length=4000)
+    reply_to: Optional[int] = None
+    image: Optional[str] = Field(default=None, max_length=8_000_000)
+    width: int = Field(default=0, ge=0, le=20000)
+    height: int = Field(default=0, ge=0, le=20000)
 
 
 class GroupIn(BaseModel):
@@ -590,20 +785,125 @@ class FcmTokenIn(BaseModel):
     platform: str = Field(default="android", max_length=24)
 
 
+class AvatarIn(BaseModel):
+    image: str = Field(min_length=32, max_length=2_000_000)
+
+
 # ---------------------------------------------------------------- утилиты
 
-def user_public(row: sqlite3.Row) -> dict:
+def _avatar_path(user_id: int) -> str:
+    return os.path.join(AVATAR_DIR, f"{user_id}.img")
+
+
+def _image_type(blob: bytes) -> Optional[str]:
+    """Тип картинки по первым байтам — файлу с расширением верить нельзя."""
+    if blob[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if blob[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if blob[:4] == b"RIFF" and blob[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def avatar_url(user_id: int, version: int) -> Optional[str]:
+    """Ссылка на аватар. Номер версии в адресе сбрасывает кеш при замене фото."""
+    if not version:
+        return None
+    return f"/api/avatar/{user_id}?v={version}"
+
+
+def _avatar_ids() -> set:
+    """Кто из пользователей точно имеет фото профиля — одним listdir вместо пачки os.path.exists."""
+    try:
+        return {int(name[:-4]) for name in os.listdir(AVATAR_DIR)
+                if name.endswith(".img") and name[:-4].isdigit()}
+    except OSError:
+        return set()
+
+
+def user_public(row: sqlite3.Row, photos: Optional[set] = None) -> dict:
+    version = row["avatar_ver"] if "avatar_ver" in row.keys() else 0
+    if photos is not None:
+        has_photo = bool(version) and row["id"] in photos
+    else:
+        has_photo = bool(version) and os.path.exists(_avatar_path(row["id"]))
     return {
         "id": row["id"],
         "username": row["username"],
         "display_name": row["display_name"],
         "avatar_color": row["avatar_color"],
+        "avatar": avatar_url(row["id"], version) if has_photo else None,
         "last_seen": row["last_seen"],
         "online": hub.online(row["id"]),
     }
 
 
-def message_public(row: sqlite3.Row) -> dict:
+def _media_path(media_id: str) -> str:
+    return os.path.join(MEDIA_DIR, f"{media_id}.img")
+
+
+def media_url(media_id: str) -> str:
+    return f"/api/media/{media_id}"
+
+
+def _media_row_public(m: sqlite3.Row) -> dict:
+    """Описание вложения для клиента.
+
+    kind: "image" — показываем картинкой (по клику увеличивается), "file" —
+    карточка файла с именем и размером; скачиваются оба одинаково.
+    """
+    mime = m["mime"] or "application/octet-stream"
+    is_image = mime.startswith("image/")
+    return {"id": m["id"], "url": media_url(m["id"]),
+            "width": m["width"], "height": m["height"],
+            "size": m["size"], "mime": mime,
+            "name": m["name"] if "name" in m.keys() else None,
+            "kind": "image" if is_image else "file"}
+
+
+def _media_text(media_id: Optional[str], media_name: Optional[str],
+                media_mime: Optional[str]) -> str:
+    """Подпись вложения в цитате/превью, когда текста нет."""
+    if not media_id:
+        return ""
+    if (media_mime or "").startswith("image/"):
+        return "Фото"
+    return f"Файл: {media_name}" if media_name else "Файл"
+
+
+def _reply_row_public(r: sqlite3.Row) -> dict:
+    text = (r["text"] or "").strip()
+    if not text and r["media_id"]:
+        keys = r.keys()
+        text = _media_text(r["media_id"],
+                           r["media_name"] if "media_name" in keys else None,
+                           r["media_mime"] if "media_mime" in keys else None)
+    return {"id": r["id"], "author_name": r["author_name"], "text": text[:160]}
+
+
+_REPLY_SQL = ("SELECT msg.id, msg.text, msg.media_id, u.display_name AS author_name, "
+              "md.name AS media_name, md.mime AS media_mime "
+              "FROM messages msg JOIN users u ON u.id = msg.user_id "
+              "LEFT JOIN media md ON md.id = msg.media_id ")
+
+
+def reply_public(conn: sqlite3.Connection, reply_id: Optional[int]) -> Optional[dict]:
+    if not reply_id:
+        return None
+    r = conn.execute(_REPLY_SQL + "WHERE msg.id = ?", (reply_id,)).fetchone()
+    return _reply_row_public(r) if r is not None else None
+
+
+def media_public(conn: sqlite3.Connection, media_id: Optional[str]) -> Optional[dict]:
+    if not media_id:
+        return None
+    m = conn.execute("SELECT * FROM media WHERE id = ?", (media_id,)).fetchone()
+    return _media_row_public(m) if m is not None else None
+
+
+def message_public(row: sqlite3.Row, reply: Optional[dict] = None,
+                   media: Optional[dict] = None) -> dict:
     return {
         "id": row["id"],
         "chat_id": row["chat_id"],
@@ -612,7 +912,32 @@ def message_public(row: sqlite3.Row) -> dict:
         "created_at": row["created_at"],
         "author_name": row["author_name"],
         "author_color": row["author_color"],
+        "author_avatar": avatar_url(row["user_id"], row["author_avatar_ver"])
+        if "author_avatar_ver" in row.keys() and row["author_avatar_ver"] else None,
+        "reply_to": reply,
+        "media": media,
+        "forward_from": row["forward_from"] if "forward_from" in row.keys() else None,
     }
+
+
+def public_messages(conn: sqlite3.Connection, rows) -> List[dict]:
+    """Пачка сообщений: ответы и фото подтягиваются одним запросом на всех."""
+    reply_ids = {r["reply_to"] for r in rows if r["reply_to"]}
+    media_ids = {r["media_id"] for r in rows if r["media_id"]}
+    replies: dict = {}
+    medias: dict = {}
+    if reply_ids:
+        marks = ",".join("?" for _ in reply_ids)
+        for rr in conn.execute(_REPLY_SQL + f"WHERE msg.id IN ({marks})",
+                               tuple(reply_ids)).fetchall():
+            replies[rr["id"]] = _reply_row_public(rr)
+    if media_ids:
+        marks = ",".join("?" for _ in media_ids)
+        for mm in conn.execute(f"SELECT * FROM media WHERE id IN ({marks})",
+                               tuple(media_ids)).fetchall():
+            medias[mm["id"]] = _media_row_public(mm)
+    return [message_public(r, replies.get(r["reply_to"]), medias.get(r["media_id"]))
+            for r in rows]
 
 
 def chat_member_ids(conn: sqlite3.Connection, chat_id: int) -> List[int]:
@@ -631,7 +956,7 @@ def chat_payload(conn: sqlite3.Connection, chat_id: int, me_id: int) -> Optional
     if me_id not in [m["id"] for m in members]:
         return None
     last = conn.execute(
-        "SELECT msg.*, u.display_name AS author_name, u.avatar_color AS author_color "
+        "SELECT msg.*, u.display_name AS author_name, u.avatar_color AS author_color, u.avatar_ver AS author_avatar_ver "
         "FROM messages msg JOIN users u ON u.id = msg.user_id "
         "WHERE msg.chat_id = ? ORDER BY msg.id DESC LIMIT 1", (chat_id,)).fetchone()
     mine = conn.execute(
@@ -652,7 +977,8 @@ def chat_payload(conn: sqlite3.Connection, chat_id: int, me_id: int) -> Optional
         "type": chat["type"],
         "title": title,
         "members": [user_public(m) for m in members],
-        "last_message": message_public(last) if last else None,
+        "last_message": message_public(last, reply_public(conn, last["reply_to"]),
+                                       media_public(conn, last["media_id"])) if last else None,
         "unread": unread,
         "last_read_id": last_read,
         "created_at": chat["created_at"],
@@ -680,6 +1006,9 @@ def touch_last_seen(user_id: int) -> None:
 # ---------------------------------------------------------------- приложение
 
 app = FastAPI(title="Syndicate Messenger", docs_url=None, redoc_url=None)
+# Ответы сжимаются: список чатов 14 КБ -> ~2 КБ, app.js 38 КБ -> ~9 КБ.
+# На мобильной сети это главное, что ускоряет первую загрузку.
+app.add_middleware(GZipMiddleware, minimum_size=500)
 init_db()
 init_push()
 init_fcm()
@@ -706,15 +1035,34 @@ def service_worker():
                                  "Service-Worker-Allowed": "/"})
 
 
+def _web_version() -> str:
+    """Номер версии app.js из index.html — чтобы было видно, что загружено на сервер."""
+    try:
+        with open(os.path.join(STATIC_DIR, "index.html"), "r", encoding="utf-8") as handle:
+            match = re.search(r"app\.js\?v=([0-9.]+)", handle.read())
+        return match.group(1) if match else ""
+    except OSError:
+        return ""
+
+
 @app.get("/healthz")
 def healthz():
     """Проверка живости + ответ на главный вопрос: база на диске или нет."""
+    started = time.perf_counter()
     with closing(db()) as conn:
         users = conn.execute("SELECT COUNT(*) AS c FROM users").fetchone()["c"]
         messages = conn.execute("SELECT COUNT(*) AS c FROM messages").fetchone()["c"]
+        try:
+            journal = str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+        except sqlite3.Error:
+            journal = "?"
+    db_ms = int((time.perf_counter() - started) * 1000)
     info = storage_report()
     return {"ok": True, "users": users, "messages": messages,
-            "db": info["db"], "persistent": info["persistent"]}
+            "db": info["db"], "persistent": info["persistent"],
+            "journal": journal, "db_ms": db_ms,
+            "web": _web_version(),
+            "secret": "env" if os.environ.get("SECRET_KEY") else "file"}
 
 
 # ---- авторизация
@@ -726,6 +1074,8 @@ async def register(data: RegisterIn):
         raise HTTPException(400, "Логин: только латиница, цифры и _")
     display = (data.display_name or username).strip() or username
     now = int(time.time())
+    # pbkdf2 — это ~100 мс счёта; в потоке он не тормозит остальные запросы
+    password_hash = await asyncio.to_thread(hash_password, data.password)
     with closing(db()) as conn, conn:
         exists = conn.execute("SELECT 1 FROM users WHERE username = ?",
                               (username,)).fetchone()
@@ -734,7 +1084,7 @@ async def register(data: RegisterIn):
         cur = conn.execute(
             "INSERT INTO users (username, display_name, password_hash, avatar_color, "
             "created_at, last_seen) VALUES (?,?,?,?,?,?)",
-            (username, display, hash_password(data.password),
+            (username, display, password_hash,
              PALETTE[secrets.randbelow(len(PALETTE))], now, now))
         user_id = cur.lastrowid
         user = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
@@ -743,7 +1093,7 @@ async def register(data: RegisterIn):
     public = user_public(user)
     await hub.broadcast(list(hub.sockets.keys()),
                         {"type": "user_registered", "user": public})
-    await push_users(others, {"title": "\u041d\u043e\u0432\u044b\u0439 \u0443\u0447\u0430\u0441\u0442\u043d\u0438\u043a",
+    push_soon(others, {"title": "\u041d\u043e\u0432\u044b\u0439 \u0443\u0447\u0430\u0441\u0442\u043d\u0438\u043a",
                               "body": f"{public['display_name']} \u043f\u0440\u0438\u0441\u043e\u0435\u0434\u0438\u043d\u0438\u043b\u0441\u044f \u043a \u0441\u0438\u043d\u0434\u0438\u043a\u0430\u0442\u0443",
                               "url": "/", "tag": "new-user"})
     return {"token": make_token(user_id), "user": public}
@@ -765,27 +1115,210 @@ def me(user=Depends(current_user)):
     return user_public(user)
 
 
+@app.get("/api/avatar/{user_id}")
+def get_avatar(user_id: int):
+    """Фото профиля. Один и тот же адрес с ?v= не меняется — можно кешировать."""
+    path = _avatar_path(user_id)
+    if not os.path.exists(path):
+        raise HTTPException(404, "Нет фото")
+    with open(path, "rb") as handle:
+        head = handle.read(12)
+    media = _image_type(head) or "image/jpeg"
+    return FileResponse(path, media_type=media,
+                        headers={"Cache-Control": "public, max-age=31536000, immutable"})
+
+
+@app.post("/api/avatar")
+async def set_avatar(data: AvatarIn, user=Depends(current_user)):
+    """Загрузить фото профиля. Приходит готовый квадрат 256x256 в data-адресе."""
+    raw = data.image.strip()
+    if raw.startswith("data:"):
+        raw = raw.split(",", 1)[1] if "," in raw else ""
+    try:
+        blob = base64.b64decode(raw, validate=True)
+    except Exception:
+        raise HTTPException(400, "Картинка не распознана")
+    if not blob:
+        raise HTTPException(400, "Пустая картинка")
+    if len(blob) > 600 * 1024:
+        raise HTTPException(413, "Картинка больше 600 КБ")
+    if not _image_type(blob):
+        raise HTTPException(400, "Подойдёт JPEG, PNG или WebP")
+    try:
+        os.makedirs(AVATAR_DIR, exist_ok=True)
+        tmp = _avatar_path(user["id"]) + ".tmp"
+        with open(tmp, "wb") as handle:
+            handle.write(blob)
+        os.replace(tmp, _avatar_path(user["id"]))
+    except OSError as exc:
+        raise HTTPException(500, f"Не удалось сохранить картинку: {exc}")
+    with closing(db()) as conn, conn:
+        conn.execute("UPDATE users SET avatar_ver = avatar_ver + 1 WHERE id = ?",
+                     (user["id"],))
+        fresh = conn.execute("SELECT * FROM users WHERE id = ?", (user["id"],)).fetchone()
+    public = user_public(fresh)
+    await hub.broadcast(list(hub.sockets.keys()), {"type": "user_update", "user": public})
+    return public
+
+
+@app.delete("/api/avatar")
+async def clear_avatar(user=Depends(current_user)):
+    """Убрать фото профиля — вернутся инициалы на цветном фоне."""
+    path = _avatar_path(user["id"])
+    if os.path.exists(path):
+        try:
+            os.remove(path)
+        except OSError as exc:
+            raise HTTPException(500, f"Не удалось удалить картинку: {exc}")
+    with closing(db()) as conn, conn:
+        conn.execute("UPDATE users SET avatar_ver = avatar_ver + 1 WHERE id = ?",
+                     (user["id"],))
+        fresh = conn.execute("SELECT * FROM users WHERE id = ?", (user["id"],)).fetchone()
+    public = user_public(fresh)
+    await hub.broadcast(list(hub.sockets.keys()), {"type": "user_update", "user": public})
+    return public
+
+
+def _download_name(name: Optional[str], mime: str, media_id: str) -> str:
+    """Имя для «Сохранить как»: исходное, а для старых фото — собранное из id."""
+    if name:
+        return name
+    ext = {"image/png": ".png", "image/webp": ".webp", "image/jpeg": ".jpg"}.get(mime, "")
+    return f"photo-{media_id[:8]}{ext}"
+
+
+def _content_disposition(filename: str, inline: bool = False) -> str:
+    """Имя файла в заголовке: ASCII-запасное и точное (RFC 5987) — для кириллицы."""
+    fallback = "".join(
+        c if (c.isascii() and (c.isalnum() or c in "-_. ")) else "_" for c in filename
+    ).strip(" .") or "file"
+    quoted = urllib.parse.quote(filename, safe="")
+    return (f"{'inline' if inline else 'attachment'}; filename=\"{fallback}\"; "
+            f"filename*=UTF-8''{quoted}")
+
+
+@app.get("/api/media/{media_id}")
+def get_media(media_id: str, download: int = 0, user=Depends(current_user)):
+    """Фото и файлы из переписки. Видят только участники чата, где вложение отправлено.
+
+    download=1 — отдать как файл (Content-Disposition: attachment) с настоящим
+    именем: «Сохранить» кладёт рядом именно «фото.jpg» или «договор.pdf», а не id.
+    """
+    if not media_id or len(media_id) > 64 or any(c not in "0123456789abcdef" for c in media_id):
+        raise HTTPException(404, "Нет вложения")
+    path = _media_path(media_id)
+    with closing(db()) as conn:
+        row = conn.execute("SELECT * FROM media WHERE id = ?", (media_id,)).fetchone()
+        if row is None or not os.path.exists(path):
+            raise HTTPException(404, "Нет вложения")
+        member = conn.execute(
+            "SELECT 1 FROM chat_members WHERE chat_id = ? AND user_id = ?",
+            (row["chat_id"], user["id"])).fetchone()
+        if not member:
+            raise HTTPException(403, "Нет доступа к этому вложению")
+        mime = row["mime"] or "application/octet-stream"
+        name = _download_name(row["name"] if "name" in row.keys() else None, mime, media_id)
+    is_image = mime.startswith("image/")
+    # Чужой HTML/SVG под видом «файла» не должен открываться в нашем домене:
+    # всё, что не картинка, отдаём только как скачиваемый файл.
+    headers = {"Cache-Control": "private, max-age=31536000, immutable"}
+    if is_image and not download:
+        headers["Content-Disposition"] = _content_disposition(name, inline=True)
+        media_type = mime
+    else:
+        headers["Content-Disposition"] = _content_disposition(name, inline=False)
+        media_type = mime if is_image else "application/octet-stream"
+    return FileResponse(path, media_type=media_type, headers=headers)
+
+
+def _fold(text: str) -> str:
+    """Сравнение без регистра и без различий «ё»/«е» — для поиска по-русски."""
+    return (text or "").casefold().replace("ё", "е")
+
+
 @app.get("/api/users")
-def list_users(q: str = "", user=Depends(current_user)):
-    # Поиск в Python: SQLite LIKE не знает регистронезависимости для кириллицы.
-    needle = q.strip().casefold()
+def list_users(q: str = "", limit: int = 200, user=Depends(current_user)):
+    """Кто уже зарегистрирован.
+
+    Без q — все участники (до limit): человека можно найти, не зная его логина, —
+    по имени, фамилии или части слова. С q — те, у кого КАЖДОЕ слово запроса
+    встречается в имени или логине (регистр и «ё» не важны). SQLite LIKE для
+    кириллицы регистронезависимость не умеет — сравниваем в Python.
+    """
+    limit = max(1, min(int(limit), 500))
+    words = [w for w in _fold(q.strip()).split() if w]
     with closing(db()) as conn:
         rows = conn.execute("SELECT * FROM users WHERE id != ? ORDER BY display_name",
                             (user["id"],)).fetchall()
-    if needle:
-        rows = [r for r in rows
-                if needle in r["display_name"].casefold()
-                or needle in r["username"].casefold()]
-    return [user_public(r) for r in rows[:40]]
+    if words:
+        def matches(row) -> bool:
+            hay = _fold(row["display_name"]) + " " + _fold(row["username"])
+            return all(w in hay for w in words)
+        rows = [r for r in rows if matches(r)]
+    return [user_public(r) for r in rows[:limit]]
 
 
 @app.get("/api/chats")
 def list_chats(user=Depends(current_user)):
+    """Список чатов одним заходом.
+
+    Раньше на каждый чат шло 6 запросов + os.path.exists на каждого участника
+    (у кого 25 чатов — полторы сотни обращений к базе и диску на одно открытие
+    приложения). Теперь: 1 запрос на чаты, 1 на участников, 1 на последние
+    сообщения, 1 на непрочитанные — и один listdir на аватары.
+    """
+    me_id = user["id"]
     with closing(db()) as conn:
-        ids = [r["chat_id"] for r in conn.execute(
-            "SELECT chat_id FROM chat_members WHERE user_id = ?", (user["id"],))]
-        chats = [chat_payload(conn, cid, user["id"]) for cid in ids]
-    chats = [c for c in chats if c]
+        rows = conn.execute(
+            "SELECT c.*, m.last_read_id AS my_last_read FROM chat_members m "
+            "JOIN chats c ON c.id = m.chat_id WHERE m.user_id = ?", (me_id,)).fetchall()
+        if not rows:
+            return []
+        ids = [r["id"] for r in rows]
+        marks = ",".join("?" for _ in ids)
+
+        members: dict = {}
+        for r in conn.execute(
+                "SELECT cm.chat_id AS chat_id, u.* FROM chat_members cm "
+                "JOIN users u ON u.id = cm.user_id "
+                f"WHERE cm.chat_id IN ({marks}) ORDER BY u.display_name", ids).fetchall():
+            members.setdefault(r["chat_id"], []).append(r)
+
+        last_rows = conn.execute(
+            "SELECT msg.*, u.display_name AS author_name, u.avatar_color AS author_color, "
+            "u.avatar_ver AS author_avatar_ver FROM messages msg "
+            "JOIN users u ON u.id = msg.user_id "
+            f"WHERE msg.id IN (SELECT MAX(id) FROM messages WHERE chat_id IN ({marks}) "
+            "GROUP BY chat_id)", ids).fetchall()
+        last_by_chat = {r["chat_id"]: p for r, p in zip(last_rows, public_messages(conn, last_rows))}
+
+        unread = {r["chat_id"]: r["c"] for r in conn.execute(
+            "SELECT msg.chat_id AS chat_id, COUNT(*) AS c FROM messages msg "
+            "JOIN chat_members cm ON cm.chat_id = msg.chat_id AND cm.user_id = ? "
+            f"WHERE msg.chat_id IN ({marks}) AND msg.id > cm.last_read_id AND msg.user_id != ? "
+            "GROUP BY msg.chat_id", [me_id, *ids, me_id]).fetchall()}
+
+        photos = _avatar_ids()
+        chats = []
+        for row in rows:
+            cid = row["id"]
+            mem = members.get(cid, [])
+            if me_id not in [m["id"] for m in mem]:
+                continue
+            title = row["title"]
+            if row["type"] == "direct":
+                other = next((m for m in mem if m["id"] != me_id), None)
+                title = other["display_name"] if other else "\u0417\u0430\u043c\u0435\u0442\u043a\u0438"
+            chats.append({
+                "id": cid,
+                "type": row["type"],
+                "title": title,
+                "members": [user_public(m, photos) for m in mem],
+                "last_message": last_by_chat.get(cid),
+                "unread": unread.get(cid, 0),
+                "last_read_id": row["my_last_read"] or 0,
+                "created_at": row["created_at"],
+            })
     chats.sort(key=lambda c: (c["last_message"]["created_at"] if c["last_message"]
                               else c["created_at"]), reverse=True)
     return chats
@@ -820,7 +1353,7 @@ async def open_direct(other_id: int, user=Depends(current_user)):
             await hub.send(uid, {"type": "chat_upsert",
                                  "chat": chat_payload(conn, chat_id, uid)})
     if created:
-        await push_users([other_id], {"title": "\u041d\u043e\u0432\u044b\u0439 \u0447\u0430\u0442",
+        push_soon([other_id], {"title": "\u041d\u043e\u0432\u044b\u0439 \u0447\u0430\u0442",
                                       "body": f"{user['display_name']} \u043d\u0430\u0447\u0430\u043b \u043f\u0435\u0440\u0435\u043f\u0438\u0441\u043a\u0443 \u0441 \u0442\u043e\u0431\u043e\u0439",
                                       "url": f"/?chat={chat_id}",
                                       "tag": f"chat-{chat_id}"})
@@ -830,11 +1363,16 @@ async def open_direct(other_id: int, user=Depends(current_user)):
 @app.post("/api/chats/group")
 async def create_group(data: GroupIn, user=Depends(current_user)):
     now = int(time.time())
+    title = data.title.strip()
+    if not title:
+        raise HTTPException(400, "\u0412\u0432\u0435\u0434\u0438 \u043d\u0430\u0437\u0432\u0430\u043d\u0438\u0435 \u0433\u0440\u0443\u043f\u043f\u044b")
     members = {user["id"]} | {int(m) for m in data.member_ids}
+    if len(members) < 2:
+        raise HTTPException(400, "\u041e\u0442\u043c\u0435\u0442\u044c \u0445\u043e\u0442\u044f \u0431\u044b \u043e\u0434\u043d\u043e\u0433\u043e \u0443\u0447\u0430\u0441\u0442\u043d\u0438\u043a\u0430")
     with closing(db()) as conn, conn:
         cur = conn.execute(
             "INSERT INTO chats (type, title, created_by, created_at) VALUES ('group', ?, ?, ?)",
-            (data.title.strip(), user["id"], now))
+            (title, user["id"], now))
         chat_id = cur.lastrowid
         for uid in members:
             if not conn.execute("SELECT 1 FROM users WHERE id = ?", (uid,)).fetchone():
@@ -849,8 +1387,8 @@ async def create_group(data: GroupIn, user=Depends(current_user)):
             if single:
                 await hub.send(uid, {"type": "chat_upsert", "chat": single})
         result = chat_payload(conn, chat_id, user["id"])
-    await push_users(members, {"title": "\u0412\u0430\u0441 \u0434\u043e\u0431\u0430\u0432\u0438\u043b\u0438 \u0432 \u0433\u0440\u0443\u043f\u043f\u0443",
-                               "body": f"\u00ab{data.title.strip()}\u00bb \u2014 \u0443\u0447\u0430\u0441\u0442\u043d\u0438\u043a\u043e\u0432: {len(members)}",
+    push_soon(members, {"title": "\u0412\u0430\u0441 \u0434\u043e\u0431\u0430\u0432\u0438\u043b\u0438 \u0432 \u0433\u0440\u0443\u043f\u043f\u0443",
+                               "body": f"\u00ab{title}\u00bb \u2014 \u0443\u0447\u0430\u0441\u0442\u043d\u0438\u043a\u043e\u0432: {len(members)}",
                                "url": f"/?chat={chat_id}",
                                "tag": f"chat-{chat_id}"},
                      exclude=user["id"])
@@ -867,7 +1405,7 @@ def get_messages(chat_id: int, before: Optional[int] = None, limit: int = 60,
             (chat_id, user["id"])).fetchone()
         if not member:
             raise HTTPException(403, "Нет доступа к этому чату")
-        sql = ("SELECT msg.*, u.display_name AS author_name, u.avatar_color AS author_color "
+        sql = ("SELECT msg.*, u.display_name AS author_name, u.avatar_color AS author_color, u.avatar_ver AS author_avatar_ver "
                "FROM messages msg JOIN users u ON u.id = msg.user_id WHERE msg.chat_id = ?")
         params: list = [chat_id]
         if before:
@@ -876,44 +1414,235 @@ def get_messages(chat_id: int, before: Optional[int] = None, limit: int = 60,
         sql += " ORDER BY msg.id DESC LIMIT ?"
         params.append(limit)
         rows = conn.execute(sql, params).fetchall()
-    return [message_public(r) for r in reversed(rows)]
+        return public_messages(conn, list(reversed(rows)))
+
+
+def _message_row(conn: sqlite3.Connection, msg_id: int) -> sqlite3.Row:
+    return conn.execute(
+        "SELECT msg.*, u.display_name AS author_name, u.avatar_color AS author_color, "
+        "u.avatar_ver AS author_avatar_ver "
+        "FROM messages msg JOIN users u ON u.id = msg.user_id WHERE msg.id = ?",
+        (msg_id,)).fetchone()
+
+
+def _message_payload(conn: sqlite3.Connection, msg_id: int) -> dict:
+    row = _message_row(conn, msg_id)
+    return message_public(row, reply_public(conn, row["reply_to"]),
+                          media_public(conn, row["media_id"]))
+
+
+def _message_preview(text: str, media: Optional[dict]) -> str:
+    """Короткий текст для списка чатов и push-уведомления."""
+    if text:
+        return text
+    if media and media.get("kind") == "file":
+        return "Файл: " + (media.get("name") or "файл")
+    return "Фото"
+
+
+async def _announce_message(members: List[int], titles: dict, payload: dict,
+                            user, preview: str) -> None:
+    """Разослать новое сообщение в сокеты и push — один код на все виды отправки."""
+    await hub.broadcast(members, {"type": "message", "message": payload})
+    short = preview if len(preview) <= 120 else preview[:117] + "\u2026"
+    push_soon(
+        members,
+        lambda uid: {"title": titles.get(uid, "\u0421\u0438\u043d\u0434\u0438\u043a\u0430\u0442"),
+                     "body": f"{user['display_name']}: {short}",
+                     "url": f"/?chat={payload['chat_id']}",
+                     "tag": f"chat-{payload['chat_id']}"},
+        exclude=user["id"],
+    )
 
 
 @app.post("/api/chats/{chat_id}/messages")
 async def post_message(chat_id: int, data: MessageIn, user=Depends(current_user)):
     text = data.text.strip()
-    if not text:
-        raise HTTPException(400, "Пустое сообщение")
+    blob = None
+    mime = None
+    if data.image:
+        raw = data.image.strip()
+        if raw.startswith("data:"):
+            raw = raw.split(",", 1)[1] if "," in raw else ""
+        try:
+            blob = base64.b64decode(raw, validate=True)
+        except Exception:
+            raise HTTPException(400, "\u041a\u0430\u0440\u0442\u0438\u043d\u043a\u0430 \u043d\u0435 \u0440\u0430\u0441\u043f\u043e\u0437\u043d\u0430\u043d\u0430")
+        if not blob:
+            raise HTTPException(400, "\u041f\u0443\u0441\u0442\u0430\u044f \u043a\u0430\u0440\u0442\u0438\u043d\u043a\u0430")
+        if len(blob) > MAX_IMAGE_BYTES:
+            raise HTTPException(413, "\u0424\u043e\u0442\u043e \u0431\u043e\u043b\u044c\u0448\u0435 3 \u041c\u0411")
+        mime = _image_type(blob)
+        if not mime:
+            raise HTTPException(400, "\u041f\u043e\u0434\u043e\u0439\u0434\u0451\u0442 JPEG, PNG \u0438\u043b\u0438 WebP")
+    if not text and not blob:
+        raise HTTPException(400, "\u041f\u0443\u0441\u0442\u043e\u0435 \u0441\u043e\u043e\u0431\u0449\u0435\u043d\u0438\u0435")
+    now = int(time.time())
+    media_id = None
+    with closing(db()) as conn, conn:
+        member = conn.execute(
+            "SELECT 1 FROM chat_members WHERE chat_id = ? AND user_id = ?",
+            (chat_id, user["id"])).fetchone()
+        if not member:
+            raise HTTPException(403, "\u041d\u0435\u0442 \u0434\u043e\u0441\u0442\u0443\u043f\u0430 \u043a \u044d\u0442\u043e\u043c\u0443 \u0447\u0430\u0442\u0443")
+        if data.reply_to:
+            target = conn.execute("SELECT id, chat_id FROM messages WHERE id = ?",
+                                  (data.reply_to,)).fetchone()
+            if target is None or target["chat_id"] != chat_id:
+                raise HTTPException(400, "\u0421\u043e\u043e\u0431\u0449\u0435\u043d\u0438\u0435 \u0434\u043b\u044f \u043e\u0442\u0432\u0435\u0442\u0430 \u043d\u0435 \u043d\u0430\u0439\u0434\u0435\u043d\u043e")
+        if blob:
+            media_id = secrets.token_hex(16)
+            try:
+                os.makedirs(MEDIA_DIR, exist_ok=True)
+                with open(_media_path(media_id), "wb") as handle:
+                    handle.write(blob)
+            except OSError as exc:
+                raise HTTPException(500, f"\u041d\u0435 \u0443\u0434\u0430\u043b\u043e\u0441\u044c \u0441\u043e\u0445\u0440\u0430\u043d\u0438\u0442\u044c \u0444\u043e\u0442\u043e: {exc}")
+            conn.execute(
+                "INSERT INTO media (id, chat_id, user_id, mime, width, height, size, created_at) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (media_id, chat_id, user["id"], mime, data.width, data.height, len(blob), now))
+        cur = conn.execute(
+            "INSERT INTO messages (chat_id, user_id, text, created_at, reply_to, media_id) "
+            "VALUES (?,?,?,?,?,?)",
+            (chat_id, user["id"], text, now, data.reply_to, media_id))
+        msg_id = cur.lastrowid
+        payload = _message_payload(conn, msg_id)
+        conn.execute("UPDATE chat_members SET last_read_id = ? WHERE chat_id = ? AND user_id = ?",
+                     (msg_id, chat_id, user["id"]))
+        members = chat_member_ids(conn, chat_id)
+        titles = {uid: chat_title_for(conn, chat_id, uid) for uid in members}
+    await _announce_message(members, titles, payload, user,
+                            _message_preview(text, payload.get("media")))
+    return payload
+
+
+def _clean_file_name(name: str) -> str:
+    """Имя файла от клиента: без путей, управляющих символов и лишних точек."""
+    raw = (name or "").replace("\\", "/").split("/")[-1].strip()
+    raw = "".join(ch for ch in raw if ch >= " " and ch not in '<>:"|?*')
+    raw = raw[:120].strip(" .")
+    return raw or "\u0444\u0430\u0439\u043b"
+
+
+@app.post("/api/chats/{chat_id}/files")
+async def upload_file(chat_id: int, request: Request, name: str = "", text: str = "",
+                      reply_to: Optional[int] = None, user=Depends(current_user)):
+    """Прислать файл (документ, архив, видео…) — тело запроса и есть файл.
+
+    Содержимое едет как есть, без base64: 20 МБ файла — это 20 МБ, а не 27 МБ
+    JSON. Имя — в ?name=, подпись — в ?text=, ответ — как у обычного сообщения.
+    Картинку, присланную «файлом», показываем картинкой.
+    """
+    text = (text or "").strip()[:4000]
+    safe_name = _clean_file_name(name)
+    length = request.headers.get("content-length")
+    if length and length.isdigit() and int(length) > MAX_FILE_BYTES:
+        raise HTTPException(413, f"\u0424\u0430\u0439\u043b \u0431\u043e\u043b\u044c\u0448\u0435 {MAX_FILE_BYTES // (1024 * 1024)} \u041c\u0411")
+    blob = await request.body()
+    if not blob:
+        raise HTTPException(400, "\u041f\u0443\u0441\u0442\u043e\u0439 \u0444\u0430\u0439\u043b")
+    if len(blob) > MAX_FILE_BYTES:
+        raise HTTPException(413, f"\u0424\u0430\u0439\u043b \u0431\u043e\u043b\u044c\u0448\u0435 {MAX_FILE_BYTES // (1024 * 1024)} \u041c\u0411")
+    mime = _image_type(blob) or "application/octet-stream"
     now = int(time.time())
     with closing(db()) as conn, conn:
         member = conn.execute(
             "SELECT 1 FROM chat_members WHERE chat_id = ? AND user_id = ?",
             (chat_id, user["id"])).fetchone()
         if not member:
-            raise HTTPException(403, "Нет доступа к этому чату")
+            raise HTTPException(403, "\u041d\u0435\u0442 \u0434\u043e\u0441\u0442\u0443\u043f\u0430 \u043a \u044d\u0442\u043e\u043c\u0443 \u0447\u0430\u0442\u0443")
+        if reply_to:
+            target = conn.execute("SELECT id, chat_id FROM messages WHERE id = ?",
+                                  (reply_to,)).fetchone()
+            if target is None or target["chat_id"] != chat_id:
+                raise HTTPException(400, "\u0421\u043e\u043e\u0431\u0449\u0435\u043d\u0438\u0435 \u0434\u043b\u044f \u043e\u0442\u0432\u0435\u0442\u0430 \u043d\u0435 \u043d\u0430\u0439\u0434\u0435\u043d\u043e")
+        media_id = secrets.token_hex(16)
+        try:
+            os.makedirs(MEDIA_DIR, exist_ok=True)
+            with open(_media_path(media_id), "wb") as handle:
+                handle.write(blob)
+        except OSError as exc:
+            raise HTTPException(500, f"\u041d\u0435 \u0443\u0434\u0430\u043b\u043e\u0441\u044c \u0441\u043e\u0445\u0440\u0430\u043d\u0438\u0442\u044c \u0444\u0430\u0439\u043b: {exc}")
+        conn.execute(
+            "INSERT INTO media (id, chat_id, user_id, mime, width, height, size, created_at, name) "
+            "VALUES (?,?,?,?,?,?,?,?,?)",
+            (media_id, chat_id, user["id"], mime, 0, 0, len(blob), now, safe_name))
         cur = conn.execute(
-            "INSERT INTO messages (chat_id, user_id, text, created_at) VALUES (?,?,?,?)",
-            (chat_id, user["id"], text, now))
+            "INSERT INTO messages (chat_id, user_id, text, created_at, reply_to, media_id) "
+            "VALUES (?,?,?,?,?,?)",
+            (chat_id, user["id"], text, now, reply_to, media_id))
         msg_id = cur.lastrowid
-        row = conn.execute(
-            "SELECT msg.*, u.display_name AS author_name, u.avatar_color AS author_color "
-            "FROM messages msg JOIN users u ON u.id = msg.user_id WHERE msg.id = ?",
-            (msg_id,)).fetchone()
-        payload = message_public(row)
+        payload = _message_payload(conn, msg_id)
         conn.execute("UPDATE chat_members SET last_read_id = ? WHERE chat_id = ? AND user_id = ?",
                      (msg_id, chat_id, user["id"]))
         members = chat_member_ids(conn, chat_id)
         titles = {uid: chat_title_for(conn, chat_id, uid) for uid in members}
-    await hub.broadcast(members, {"type": "message", "message": payload})
-    preview = text if len(text) <= 120 else text[:117] + "\u2026"
-    await push_users(
-        members,
-        lambda uid: {"title": titles.get(uid, "\u0421\u0438\u043d\u0434\u0438\u043a\u0430\u0442"),
-                     "body": f"{user['display_name']}: {preview}",
-                     "url": f"/?chat={chat_id}",
-                     "tag": f"chat-{chat_id}"},
-        exclude=user["id"],
-    )
+    await _announce_message(members, titles, payload, user,
+                            _message_preview(text, payload.get("media")))
+    return payload
+
+
+class ForwardIn(BaseModel):
+    message_id: int
+
+
+@app.post("/api/chats/{chat_id}/forward")
+async def forward_message(chat_id: int, data: ForwardIn, user=Depends(current_user)):
+    """Переслать сообщение (текст и/или вложение) в другой чат.
+
+    Вложение копируется в новый чат со своим id: доступ к фото/файлу по-прежнему
+    только у участников того чата, куда его переслали (и исходного).
+    """
+    now = int(time.time())
+    with closing(db()) as conn, conn:
+        member = conn.execute(
+            "SELECT 1 FROM chat_members WHERE chat_id = ? AND user_id = ?",
+            (chat_id, user["id"])).fetchone()
+        if not member:
+            raise HTTPException(403, "\u041d\u0435\u0442 \u0434\u043e\u0441\u0442\u0443\u043f\u0430 \u043a \u044d\u0442\u043e\u043c\u0443 \u0447\u0430\u0442\u0443")
+        src = conn.execute(
+            "SELECT msg.*, u.display_name AS author_name FROM messages msg "
+            "JOIN users u ON u.id = msg.user_id WHERE msg.id = ?",
+            (data.message_id,)).fetchone()
+        if src is None:
+            raise HTTPException(404, "\u0421\u043e\u043e\u0431\u0449\u0435\u043d\u0438\u0435 \u043d\u0435 \u043d\u0430\u0439\u0434\u0435\u043d\u043e")
+        source_member = conn.execute(
+            "SELECT 1 FROM chat_members WHERE chat_id = ? AND user_id = ?",
+            (src["chat_id"], user["id"])).fetchone()
+        if not source_member:
+            raise HTTPException(403, "\u041d\u0435\u0442 \u0434\u043e\u0441\u0442\u0443\u043f\u0430 \u043a \u0438\u0441\u0445\u043e\u0434\u043d\u043e\u043c\u0443 \u0441\u043e\u043e\u0431\u0449\u0435\u043d\u0438\u044e")
+        media_id = None
+        if src["media_id"]:
+            m = conn.execute("SELECT * FROM media WHERE id = ?", (src["media_id"],)).fetchone()
+            src_path = _media_path(src["media_id"])
+            if m is not None and os.path.exists(src_path):
+                media_id = secrets.token_hex(16)
+                try:
+                    os.makedirs(MEDIA_DIR, exist_ok=True)
+                    shutil.copyfile(src_path, _media_path(media_id))
+                except OSError as exc:
+                    raise HTTPException(500, f"\u041d\u0435 \u0443\u0434\u0430\u043b\u043e\u0441\u044c \u043f\u0435\u0440\u0435\u0441\u043b\u0430\u0442\u044c \u0432\u043b\u043e\u0436\u0435\u043d\u0438\u0435: {exc}")
+                conn.execute(
+                    "INSERT INTO media (id, chat_id, user_id, mime, width, height, size, created_at, name) "
+                    "VALUES (?,?,?,?,?,?,?,?,?)",
+                    (media_id, chat_id, user["id"], m["mime"], m["width"], m["height"],
+                     m["size"], now, m["name"] if "name" in m.keys() else None))
+        text = (src["text"] or "").strip()
+        if not text and not media_id:
+            raise HTTPException(400, "\u0412 \u0441\u043e\u043e\u0431\u0449\u0435\u043d\u0438\u0438 \u043d\u0435\u0447\u0435\u0433\u043e \u043f\u0435\u0440\u0435\u0441\u044b\u043b\u0430\u0442\u044c")
+        cur = conn.execute(
+            "INSERT INTO messages (chat_id, user_id, text, created_at, reply_to, media_id, forward_from) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (chat_id, user["id"], text, now, None, media_id, src["author_name"]))
+        msg_id = cur.lastrowid
+        payload = _message_payload(conn, msg_id)
+        conn.execute("UPDATE chat_members SET last_read_id = ? WHERE chat_id = ? AND user_id = ?",
+                     (msg_id, chat_id, user["id"]))
+        members = chat_member_ids(conn, chat_id)
+        titles = {uid: chat_title_for(conn, chat_id, uid) for uid in members}
+    await _announce_message(members, titles, payload, user,
+                            _message_preview(text, payload.get("media")))
     return payload
 
 
@@ -1011,23 +1740,38 @@ def fcm_status(user=Depends(current_user)):
 
 @app.post("/api/fcm/test")
 async def fcm_test(user=Depends(current_user)):
-    """Проверка именно телефонного канала: не зависит от того, открыто ли приложение."""
-    if not FCM_SA:
-        with closing(db()) as conn:
-            mine = conn.execute("SELECT COUNT(*) AS c FROM fcm_tokens WHERE user_id = ?",
-                                (user["id"],)).fetchone()["c"]
-        return {"ok": False, "sent": 0, "enabled": False, "my_devices": mine,
-                "reason": "Ключ Firebase не загружен на сервер"}
+    """Проверка телефонного канала. Шлёт напрямую в FCM, даже если человек
+    сейчас в сети в браузере: иначе из открытой вкладки её не выполнить."""
     with closing(db()) as conn:
-        rows = conn.execute("SELECT 1 FROM fcm_tokens WHERE user_id = ?",
+        rows = conn.execute("SELECT token FROM fcm_tokens WHERE user_id = ?",
                             (user["id"],)).fetchall()
-    sent = 0
-    for _ in rows:
-        sent += await fcm_users([user["id"]], {
-            "title": "Синдикат",
-            "body": "Проверка закрытого приложения. Уведомления работают.",
-            "url": "/", "tag": "test-fcm"})
-    return {"ok": sent > 0, "sent": sent, "enabled": True, "my_devices": len(rows)}
+    if not rows:
+        return {"ok": False, "sent": 0, "enabled": bool(FCM_SA), "my_devices": 0,
+                "reason": "Телефон ещё не зарегистрирован — откройте приложение и войдите"}
+    if not FCM_SA:
+        return {"ok": False, "sent": 0, "enabled": False, "my_devices": len(rows),
+                "reason": "Ключ Firebase не загружен на сервер"}
+    sent, problems, dead = 0, [], []
+    for row in rows:
+        status, detail = await asyncio.to_thread(
+            _fcm_send_one, row["token"], "Синдикат",
+            "Проверка закрытого приложения. Уведомления работают.",
+            "/", "test-fcm")
+        if status == "ok":
+            sent += 1
+        elif status == "gone":
+            dead.append(row["token"])
+            problems.append(detail)
+        else:
+            problems.append(detail)
+    if dead:
+        with closing(db()) as conn, conn:
+            conn.executemany("DELETE FROM fcm_tokens WHERE token = ?", [(d,) for d in dead])
+    out = {"ok": sent > 0, "sent": sent, "enabled": True,
+           "my_devices": len(rows) - len(dead)}
+    if problems:
+        out["reason"] = problems[0]
+    return out
 
 
 @app.post("/api/push/test")
@@ -1064,7 +1808,7 @@ async def add_member(chat_id: int, data: MemberIn, user=Depends(current_user)):
         if single:
             await hub.send(uid, {"type": "chat_upsert", "chat": single})
     if not already:
-        await push_users([data.user_id], {
+        push_soon([data.user_id], {
             "title": "\u0412\u0430\u0441 \u0434\u043e\u0431\u0430\u0432\u0438\u043b\u0438 \u0432 \u0433\u0440\u0443\u043f\u043f\u0443",
             "body": f"\u00ab{group_title}\u00bb \u2014 {user['display_name']} \u0434\u043e\u0431\u0430\u0432\u0438\u043b \u0442\u0435\u0431\u044f",
             "url": f"/?chat={chat_id}", "tag": f"chat-{chat_id}"})
@@ -1090,6 +1834,7 @@ async def ws_endpoint(ws: WebSocket, token: Optional[str] = Query(None)):
     try:
         while True:
             raw = await ws.receive_text()
+            hub.touch(uid)  # клиент жив и на связи (ping раз в 20 с)
             try:
                 event = json.loads(raw)
             except Exception:
@@ -1116,6 +1861,20 @@ async def ws_endpoint(ws: WebSocket, token: Optional[str] = Query(None)):
         if not hub.online(uid):
             await hub.broadcast(list(hub.sockets.keys()),
                                 {"type": "presence", "user_id": uid, "online": False})
+
+
+@app.middleware("http")
+async def static_no_cache(request, call_next):
+    """Статика всегда сверяется с сервером: после обновления файлов браузер
+    не должен оставаться на старом app.js из кеша."""
+    response = await call_next(request)
+    if request.url.path.startswith("/static/"):
+        if request.query_params.get("v"):
+            # адрес с номером версии не меняется — браузер и WebView держат файл у себя
+            response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        else:
+            response.headers["Cache-Control"] = "no-cache"
+    return response
 
 
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")

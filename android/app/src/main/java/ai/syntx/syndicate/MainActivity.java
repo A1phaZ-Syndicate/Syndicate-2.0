@@ -2,6 +2,7 @@ package ai.syntx.syndicate;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.DownloadManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -14,6 +15,7 @@ import android.net.Uri;
 import android.provider.Settings;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.InputType;
@@ -24,7 +26,9 @@ import android.view.MenuItem;
 import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.CookieManager;
+import android.webkit.DownloadListener;
 import android.webkit.JavascriptInterface;
+import android.webkit.URLUtil;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
@@ -37,10 +41,12 @@ import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import com.google.firebase.messaging.FirebaseMessaging;
 
 import java.io.BufferedReader;
+import java.io.File;
 import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
 import java.net.URL;
@@ -65,6 +71,7 @@ public class MainActivity extends Activity {
     private static final String KEY_SERVER = "server";
 
     private static final int PERMISSION_NOTIFICATIONS = 101;
+    private static final int PERMISSION_STORAGE = 102;
     private static final int REQUEST_FILE_CHOOSER = 202;
     private static final int GOLD = 0xFFC9A227;
     private static final int INK = 0xFF0A0A0C;
@@ -79,6 +86,9 @@ public class MainActivity extends Activity {
     private ValueCallback<Uri[]> fileChooserCallback;
     private ProgressBar progress;
     private String server;
+    /** Что сохранить, если Android до 10 спрашивает разрешение на память. */
+    private String pendingSaveUrl;
+    private String pendingSaveName;
 
     private interface Callback {
         void done(boolean ok);
@@ -124,6 +134,151 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void requestNotifications() {
             runOnUiThread(() -> askNotificationsInteractive());
+        }
+
+        /**
+         * «Сохранить» у фото или файла: интерфейс зовёт SyndicateAndroid.saveFile(ссылка, имя).
+         * Ссылка — /api/media/…?download=1&token=… (абсолютная или относительная).
+         * Файл скачивает системный загрузчик Android и кладёт в общие «Загрузки» —
+         * его видно в приложении «Файлы» → «Загрузки», в шторке придёт уведомление.
+         */
+        @JavascriptInterface
+        public void saveFile(String url, String name) {
+            runOnUiThread(() -> saveToDownloads(url, name));
+        }
+    }
+
+    // ------------------------------------------------------------- сохранение файлов
+
+    /** Абсолютная ссылка: относительный путь /api/media/… достраиваем от адреса сервера. */
+    private String absoluteSaveUrl(String url) {
+        if (url == null) return null;
+        String raw = url.trim();
+        if (raw.isEmpty()) return null;
+        if (raw.startsWith("http://") || raw.startsWith("https://")) return raw;
+        String base = server != null ? server : prefs().getString(KEY_SERVER, DEFAULT_SERVER);
+        if (base.endsWith("/")) base = base.substring(0, base.length() - 1);
+        return raw.startsWith("/") ? base + raw : base + "/" + raw;
+    }
+
+    /** Настоящее имя файла: без каталогов, управляющих символов и запрещённых в Android знаков. */
+    private static String cleanFileName(String name) {
+        String n = name == null ? "" : name.trim();
+        int cut = Math.max(n.lastIndexOf('/'), n.lastIndexOf('\\'));
+        if (cut >= 0) n = n.substring(cut + 1);
+        n = n.replaceAll("[\\\\/:*?\"<>|\\u0000-\\u001f]", "_");
+        while (n.startsWith(".")) n = n.substring(1);
+        if (n.length() > 150) {
+            int dot = n.lastIndexOf('.');
+            String ext = dot > 0 && n.length() - dot <= 12 ? n.substring(dot) : "";
+            n = n.substring(0, 150 - ext.length()) + ext;
+        }
+        return n.isEmpty() ? "файл" : n;
+    }
+
+    /** Скачиваем только с нашего сервера (или его поддомена) — чужие адреса не берём. */
+    private boolean isOurUrl(String target) {
+        try {
+            String host = Uri.parse(target).getHost();
+            String base = server != null ? server : prefs().getString(KEY_SERVER, DEFAULT_SERVER);
+            String baseHost = Uri.parse(base).getHost();
+            if (host == null || baseHost == null) return false;
+            return host.equals(baseHost) || host.endsWith("." + baseHost);
+        } catch (Exception exc) {
+            return false;
+        }
+    }
+
+    /** Имя из заголовка Content-Disposition: filename*=UTF-8''… (кириллица) важнее простого filename=. */
+    private static String fileNameFromDisposition(String contentDisposition) {
+        if (contentDisposition == null) return null;
+        int star = contentDisposition.indexOf("filename*=");
+        if (star < 0) return null;
+        String rest = contentDisposition.substring(star + "filename*=".length());
+        int semi = rest.indexOf(';');
+        if (semi >= 0) rest = rest.substring(0, semi);
+        rest = rest.trim().replace("\"", "");
+        int ticks = rest.indexOf("''");
+        if (ticks >= 0) rest = rest.substring(ticks + 2);
+        try {
+            return java.net.URLDecoder.decode(rest, "UTF-8");
+        } catch (Exception exc) {
+            return null;
+        }
+    }
+
+    private void saveToDownloads(String url, String name) {
+        String target = absoluteSaveUrl(url);
+        if (target == null || !isOurUrl(target)) {
+            Toast.makeText(this, "Не удалось сохранить: ссылка не с нашего сервера",
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String safeName = cleanFileName(name);
+        // До Android 10 запись в общие «Загрузки» требует разрешения на память.
+        // На Android 10+ система сама кладёт файл в «Загрузки», разрешение не нужно.
+        if (Build.VERSION.SDK_INT < 29
+                && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                != PackageManager.PERMISSION_GRANTED) {
+            pendingSaveUrl = target;
+            pendingSaveName = safeName;
+            requestPermissions(new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE},
+                    PERMISSION_STORAGE);
+            return;
+        }
+        enqueueDownload(target, safeName, true);
+    }
+
+    /**
+     * Свободное имя в «Загрузках»: системный загрузчик не перезаписывает файл, а падает,
+     * если файл с таким именем уже лежит. Тогда «Договор.pdf» → «Договор (1).pdf».
+     */
+    private String uniquePublicName(String name) {
+        try {
+            File dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+            if (dir == null || !new File(dir, name).exists()) return name;
+            int dot = name.lastIndexOf('.');
+            String base = dot > 0 ? name.substring(0, dot) : name;
+            String ext = dot > 0 ? name.substring(dot) : "";
+            for (int i = 1; i < 1000; i++) {
+                String candidate = base + " (" + i + ")" + ext;
+                if (!new File(dir, candidate).exists()) return candidate;
+            }
+        } catch (Exception ignored) {
+        }
+        return name;
+    }
+
+    /** Отдать ссылку системному загрузчику. common — в общие «Загрузки», иначе — в папку приложения. */
+    private void enqueueDownload(String target, String safeName, boolean common) {
+        if (common) safeName = uniquePublicName(safeName);
+        try {
+            DownloadManager manager = (DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE);
+            if (manager == null) throw new IllegalStateException("нет системного загрузчика");
+            DownloadManager.Request request = new DownloadManager.Request(Uri.parse(target));
+            request.setTitle(safeName);
+            request.setDescription("Синдикат");
+            request.setNotificationVisibility(
+                    DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+            if (common) {
+                request.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, safeName);
+            } else {
+                request.setDestinationInExternalFilesDir(
+                        this, Environment.DIRECTORY_DOWNLOADS, safeName);
+            }
+            manager.enqueue(request);
+            if (!common) {
+                Toast.makeText(this,
+                        "Нет доступа к «Загрузкам» — сохраняем в папку приложения",
+                        Toast.LENGTH_LONG).show();
+            }
+        } catch (Exception exc) {
+            if (common) {
+                // В общие «Загрузки» не пустили — кладём в папку приложения (она без разрешений).
+                enqueueDownload(target, safeName, false);
+            } else {
+                Toast.makeText(this, "Не удалось сохранить файл", Toast.LENGTH_SHORT).show();
+            }
         }
     }
 
@@ -242,6 +397,17 @@ public class MainActivity extends Activity {
         if (requestCode == PERMISSION_NOTIFICATIONS) {
             if (notificationsEnabled()) pushFcmToken();
             updateNotifyState();
+        }
+        if (requestCode == PERMISSION_STORAGE) {
+            String url = pendingSaveUrl;
+            String name = pendingSaveName;
+            pendingSaveUrl = null;
+            pendingSaveName = null;
+            if (url != null) {
+                boolean granted = grantResults.length > 0
+                        && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+                enqueueDownload(url, name, granted);
+            }
         }
     }
 
@@ -588,6 +754,19 @@ public class MainActivity extends Activity {
                 } catch (Exception ignored) {
                 }
                 return true;
+            }
+        });
+
+        // Ссылки «скачать» (если что-то откроет файл напрямую, а не через мост saveFile) —
+        // системному загрузчику: WebView сам файлы не сохраняет.
+        web.setDownloadListener(new DownloadListener() {
+            @Override
+            public void onDownloadStart(String url, String userAgent, String contentDisposition,
+                                        String mimetype, long contentLength) {
+                String fromHeader = fileNameFromDisposition(contentDisposition);
+                String name = fromHeader != null
+                        ? fromHeader : URLUtil.guessFileName(url, contentDisposition, mimetype);
+                saveToDownloads(url, name);
             }
         });
 

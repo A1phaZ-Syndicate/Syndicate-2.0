@@ -182,6 +182,11 @@ input { font: inherit; }
 .app {
   display: grid;
   grid-template-columns: 344px 1fr;
+  /* Строка ровно в высоту экрана. Без этого строка неявная и растягивается
+     по высоте содержимого: на экране шире 760px чат-панель и список чатов
+     становились в 2700px высотой, а body с overflow:hidden обрезал их —
+     сообщения не прокручивались и чат всегда показывался с самого верха. */
+  grid-template-rows: minmax(0, 1fr);
   height: 100%;
   height: 100dvh;
   background: var(--bg);
@@ -193,6 +198,8 @@ input { font: inherit; }
   display: flex;
   flex-direction: column;
   min-width: 0;
+  min-height: 0;
+  overflow: hidden;
   padding-top: env(safe-area-inset-top);
   position: relative;
 }
@@ -243,6 +250,23 @@ input { font: inherit; }
   box-shadow: 0 0 0 1px rgba(0, 0, 0, .5) inset;
 }
 
+/* Фото профиля вместо инициалов: тот же квадрат, картинка по центру */
+.avatar.has-photo { background-size: cover; background-position: center; }
+
+/* Свой аватар в шапке — на него нажимают, чтобы сменить фото */
+#me-avatar { cursor: pointer; position: relative; }
+#me-avatar::after {
+  content: "\270E";
+  position: absolute; right: -4px; bottom: -4px;
+  width: 16px; height: 16px;
+  display: grid; place-items: center;
+  font-size: 9px; line-height: 1;
+  color: #12100a; background: var(--gold);
+  border-radius: 2px;
+  box-shadow: 0 0 0 1px #0c0c0f;
+}
+#me-avatar:hover { box-shadow: 0 0 0 1px var(--gold) inset, 0 0 8px var(--gold-soft); }
+
 .search-wrap { padding: 10px 12px; }
 #search {
   width: 100%;
@@ -260,6 +284,7 @@ input { font: inherit; }
 
 .chat-list, .people {
   overflow-y: auto; flex: 1;
+  min-height: 0;
   padding-bottom: 10px;
   -webkit-overflow-scrolling: touch;
 }
@@ -351,6 +376,8 @@ input { font: inherit; }
 .chat-pane {
   display: flex; flex-direction: column;
   min-width: 0;
+  min-height: 0;
+  overflow: hidden;
   position: relative;
   background:
     radial-gradient(760px 460px at 74% -6%, rgba(201, 162, 39, .045), transparent 62%),
@@ -402,10 +429,12 @@ input { font: inherit; }
 
 .messages {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
   padding: 18px 18px 8px;
   display: flex; flex-direction: column; gap: 3px;
-  scroll-behavior: smooth;
+  /* без scroll-behavior: smooth — прокрутка к низу и возврат на место должны быть мгновенными;
+     плавный переход к сообщению по цитате задаётся явно в jumpToMessage() */
   -webkit-overflow-scrolling: touch;
 }
 
@@ -479,10 +508,29 @@ input { font: inherit; }
 @keyframes pulse { 0%, 100% { opacity: .4 } 50% { opacity: 1 } }
 
 .composer {
+  position: relative;
   padding: 9px 14px calc(12px + env(safe-area-inset-bottom));
   background: #0f0f13;
   border-top: 1px solid var(--line);
 }
+
+/* меню «Фото / Файл» над скрепкой */
+.attach-menu {
+  position: absolute;
+  left: 14px; bottom: calc(100% - 4px);
+  z-index: 6;
+  display: flex; flex-direction: column;
+  min-width: 154px; padding: 5px;
+  background: linear-gradient(180deg, #17171d 0%, #101014 100%);
+  border: 1px solid var(--gold-line);
+  border-radius: 4px;
+  box-shadow: 0 16px 46px rgba(0, 0, 0, .75);
+}
+.attach-item {
+  text-align: left; padding: 12px 14px;
+  font-size: 13.5px; border-radius: 3px; color: var(--text);
+}
+.attach-item:hover { background: rgba(201, 162, 39, .10); color: var(--gold-2); }
 .composer form { display: flex; align-items: center; gap: 8px; }
 #composer-input {
   flex: 1;
@@ -508,6 +556,152 @@ input { font: inherit; }
 }
 .send:hover { filter: brightness(1.08); }
 .send:active { transform: scale(.95); }
+
+/* ответ на сообщение и фото в переписке */
+.composer-preview { display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px; }
+.chip {
+  display: flex; align-items: center; gap: 10px;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-left: 2px solid var(--gold);
+  border-radius: 3px;
+  background: #121216;
+}
+.chip-body { flex: 1; min-width: 0; }
+.chip-head { font-size: 10.5px; letter-spacing: .1em; text-transform: uppercase; color: var(--gold); }
+.chip-text {
+  font-size: 12.5px; color: var(--muted);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.chip-photo { width: 38px; height: 38px; object-fit: cover; border-radius: 3px; flex: 0 0 38px; }
+.chip-cancel { color: var(--muted); font-size: 13px; padding: 4px 6px; flex: 0 0 auto; }
+.chip-cancel:hover { color: var(--text); }
+.composer-photo {
+  width: 42px; height: 42px; flex: 0 0 42px;
+  border-radius: 3px;
+  border: 1px solid var(--line);
+  background: #0d0d11;
+  color: var(--muted);
+  font-size: 17px;
+  transition: color .15s, border-color .15s;
+}
+.composer-photo:hover { color: var(--gold-2); border-color: var(--gold-line); }
+
+.quote {
+  border-left: 2px solid var(--gold);
+  padding: 2px 8px;
+  margin-bottom: 5px;
+  background: rgba(201, 162, 39, .06);
+  border-radius: 2px;
+  cursor: pointer;
+  white-space: normal;
+}
+.quote-author { font-size: 11.5px; font-weight: 600; color: var(--gold-2); }
+.quote-text {
+  font-size: 12.5px; color: var(--muted);
+  overflow: hidden; text-overflow: ellipsis;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+}
+.quote:hover { background: rgba(201, 162, 39, .12); }
+
+.forwarded {
+  font-size: 10.5px; letter-spacing: .06em;
+  color: var(--gold); opacity: .85;
+  margin-bottom: 4px;
+  white-space: normal;
+}
+.file-card {
+  display: flex; align-items: center; gap: 10px;
+  padding: 8px 8px 8px 10px;
+  margin: -2px -6px 4px;
+  max-width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: rgba(13, 13, 17, .72);
+  white-space: normal;
+}
+.file-icon {
+  width: 36px; height: 36px; flex: 0 0 36px;
+  display: grid; place-items: center;
+  font-size: 18px; border-radius: 4px;
+  background: #0d0d11; border: 1px solid var(--line);
+}
+.file-body { flex: 1; min-width: 0; cursor: pointer; }
+.file-name {
+  font-size: 13.5px; color: var(--text);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.file-size { font-size: 11px; color: var(--muted); letter-spacing: .04em; }
+.file-btn {
+  flex: 0 0 auto; padding: 6px 7px;
+  font-size: 13px; color: var(--muted); border-radius: 3px;
+}
+.file-btn:hover { color: var(--gold-2); background: rgba(201, 162, 39, .10); }
+
+.photo { margin: -2px -6px 4px; line-height: 0; max-width: 100%; }
+.photo img {
+  display: block;
+  max-width: min(100%, 300px);
+  max-height: 340px;
+  width: auto; height: auto;
+  border-radius: 8px;
+  cursor: zoom-in;
+  background: #0d0d11;
+}
+.msg .reply-btn {
+  font-size: 11px;
+  color: var(--muted);
+  margin-left: 7px;
+  padding: 0 2px;
+  opacity: 0;
+  transition: opacity .12s, color .12s;
+  vertical-align: baseline;
+}
+.msg:hover .reply-btn { opacity: .9; }
+.reply-btn:hover { color: var(--gold-2); }
+@media (hover: none) { .msg .reply-btn { opacity: .55; } }
+
+.msg.flash .bubble { animation: flash-msg 1.2s ease; }
+@keyframes flash-msg {
+  0% { box-shadow: 0 0 0 1px var(--gold), 0 0 14px rgba(201, 162, 39, .45); }
+  100% { box-shadow: 0 0 0 1px transparent, 0 0 0 transparent; }
+}
+
+.lightbox {
+  position: fixed; inset: 0;
+  z-index: 80;
+  background: rgba(3, 3, 5, .94);
+  display: flex; align-items: center; justify-content: center;
+  padding: 24px;
+}
+.lightbox img {
+  max-width: 100%; max-height: calc(100% - 58px);
+  border-radius: 4px;
+  box-shadow: 0 20px 70px rgba(0, 0, 0, .8);
+}
+.lightbox-actions {
+  position: absolute; left: 0; right: 0; bottom: calc(18px + env(safe-area-inset-bottom));
+  display: flex; gap: 10px; justify-content: center; padding: 0 16px;
+  pointer-events: none;
+}
+.lightbox-btn {
+  pointer-events: auto;
+  padding: 11px 18px;
+  font-size: 11px; letter-spacing: .16em; text-transform: uppercase;
+  color: var(--gold-2);
+  background: rgba(21, 21, 26, .92);
+  border: 1px solid var(--gold-line);
+  border-radius: 3px;
+  box-shadow: 0 8px 26px rgba(0, 0, 0, .6);
+  transition: color .15s, background .15s, border-color .15s;
+}
+.lightbox-btn:hover { color: #fff8e6; border-color: var(--gold); background: rgba(34, 29, 19, .96); }
+.lightbox-close {
+  position: absolute; top: 14px; right: 18px;
+  font-size: 20px; color: var(--muted);
+  padding: 6px 10px;
+}
+.lightbox-close:hover { color: var(--text); }
 
 /* ---------------------------------------------------------------- окна */
 
@@ -553,12 +747,83 @@ input { font: inherit; }
   color: var(--muted);
   margin: 16px 0 8px;
 }
+.modal-search { margin: 0 0 8px; }
+.modal-count { color: var(--gold); }
 .modal-people { overflow-y: auto; margin: 0 -8px; padding: 0 8px; max-height: 44vh; }
 .modal-people .row { margin: 0; }
-.modal-people .row input { accent-color: var(--gold); width: 18px; height: 18px; }
+/* Чекбокс участника. Раньше сюда попадали общие стили .modal-card input
+   (width:100%, padding 12px 14px) — поле сжималось до 0×0, галочка не
+   рисовалась и отметить участника было невозможно. Здесь всё сбрасываем. */
+.modal-people .row input[type="checkbox"] {
+  accent-color: var(--gold);
+  width: 20px; height: 20px;
+  padding: 0; margin: 0;
+  flex: 0 0 20px;
+  background: #0d0d11;
+  border: 1px solid var(--gold-line);
+  border-radius: 2px;
+  box-shadow: none;
+  cursor: pointer;
+}
+.modal-people .row.selected {
+  background: rgba(201, 162, 39, .12);
+  border-left-color: var(--gold);
+}
+.modal-people .row.selected .row-title { color: var(--gold-2); }
 .modal-actions { display: flex; gap: 8px; margin-top: 18px; }
 .modal-actions .primary { flex: 1; }
 .modal-actions .ghost { flex: 0 0 112px; }
+
+/* меню действий над сообщением (долгое нажатие / двойной клик) */
+.sheet {
+  position: fixed; inset: 0;
+  z-index: 70;
+  background: rgba(3, 3, 5, .72);
+  display: flex; align-items: flex-end; justify-content: center;
+  padding: 16px;
+}
+.sheet-card {
+  width: 100%; max-width: 360px;
+  display: flex; flex-direction: column;
+  padding: 6px;
+  background: linear-gradient(180deg, #15151a 0%, #0e0e12 100%);
+  border: 1px solid var(--gold-line);
+  border-radius: 4px;
+  box-shadow: 0 26px 80px rgba(0, 0, 0, .8);
+}
+.sheet-item {
+  text-align: left; padding: 14px 16px;
+  font-size: 14px; color: var(--text); border-radius: 3px;
+}
+.sheet-item:hover { background: rgba(201, 162, 39, .10); color: var(--gold-2); }
+.sheet-cancel {
+  color: var(--muted); margin-top: 4px;
+  border-top: 1px solid var(--line); border-radius: 0 0 3px 3px;
+}
+
+/* короткая плашка внизу: «Файл сохранён», «Переслано в …» */
+.toast {
+  position: fixed; left: 50%;
+  bottom: calc(86px + env(safe-area-inset-bottom));
+  transform: translateX(-50%);
+  z-index: 90;
+  max-width: calc(100vw - 32px);
+  padding: 10px 16px;
+  text-align: center;
+  font-size: 12.5px; letter-spacing: .04em;
+  color: var(--gold-2);
+  background: #1c1910;
+  border: 1px solid var(--gold-line);
+  border-radius: 3px;
+  box-shadow: 0 14px 40px rgba(0, 0, 0, .7);
+}
+
+/* заголовок списка людей: «Все участники: 12» */
+.people-note {
+  padding: 10px 14px 4px;
+  font-size: 9.5px; letter-spacing: .16em; text-transform: uppercase;
+  color: var(--muted);
+}
 
 .install-banner {
   position: fixed;

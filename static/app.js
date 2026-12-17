@@ -3,6 +3,23 @@
   "use strict";
 
   const $ = (sel) => document.querySelector(sel);
+  const APP_VERSION = "6.14";
+  window.__syndicateVersion = APP_VERSION;
+
+  // Страница могла прийти из старого кеша (service worker отдаёт её из кеша) и
+  // ссылаться на старый style.css. Тогда вёрстка «старая» — лечится одной
+  // перезагрузкой: новый sw.js уже отдаёт свежую страницу из сети.
+  (function fixStaleShell() {
+    try {
+      const link = document.querySelector('link[href*="style.css?v="]');
+      const m = link && /[?&]v=([0-9.]+)/.exec(link.getAttribute("href") || "");
+      if (m && m[1] !== APP_VERSION && sessionStorage.getItem("syndicate_shell_v") !== APP_VERSION) {
+        sessionStorage.setItem("syndicate_shell_v", APP_VERSION);
+        location.reload();
+      }
+    } catch (_) {}
+  })();
+
   const state = {
     token: localStorage.getItem("syndicate_token") || null,
     me: null,
@@ -12,8 +29,38 @@
     ws: null,
     typingTimers: new Map(),
     lastTypingSent: 0,
+    replyTo: null,
+    pendingImage: null,
+    pendingFile: null,
     authMode: "login",
+    openSeq: 0,
   };
+
+  /* ---- что помним на устройстве между запусками ----
+     Чтобы приложение открывалось сразу, не дожидаясь сети: профиль, список чатов,
+     последние сообщения каждого чата и место, где читали переписку. */
+  const K = {
+    me: "syndicate_me",
+    chats: "syndicate_chats",
+    msgs: (id) => "syndicate_msgs_" + id,
+    pos: (id) => "syndicate_pos_" + id,
+  };
+  function cacheGet(key) {
+    try { const raw = localStorage.getItem(key); return raw ? JSON.parse(raw) : null; } catch (_) { return null; }
+  }
+  function cacheSet(key, value) {
+    try { localStorage.setItem(key, JSON.stringify(value)); } catch (_) {}
+  }
+  function cacheClear() {
+    try {
+      for (const k of Object.keys(localStorage)) {
+        if (k === K.me || k === K.chats ||
+            k.startsWith("syndicate_msgs_") || k.startsWith("syndicate_pos_")) {
+          localStorage.removeItem(k);
+        }
+      }
+    } catch (_) {}
+  }
 
   async function api(path, options = {}) {
     const opts = { method: options.method || "GET", headers: {} };
@@ -23,13 +70,125 @@
       opts.body = JSON.stringify(options.body);
     }
     const res = await fetch(path, opts);
-    if (res.status === 401) {
-      logout();
-      throw new Error("Сессия истекла, войди заново");
-    }
     const data = await res.json().catch(() => null);
+    if (res.status === 401) {
+      const isAuthCall = path === "/api/login" || path === "/api/register";
+      if (!isAuthCall && state.token) {
+        logout();
+        throw new Error("Сессия истекла, войди заново");
+      }
+      throw new Error((data && data.detail) || "Неверный логин или пароль");
+    }
     if (!res.ok) throw new Error((data && data.detail) || "Ошибка сети");
     return data;
+  }
+
+  /* ---------------------------------------------------- вложения: сохранить / переслать */
+
+  let toastTimer = null;
+  function toast(text, kind) {
+    const el = $("#toast");
+    if (!el) return;
+    el.textContent = String(text || "");
+    el.className = "toast" + (kind ? " " + kind : "");
+    el.classList.remove("hidden");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.add("hidden"), 2600);
+  }
+
+  function fmtSize(bytes) {
+    const n = Number(bytes) || 0;
+    if (n < 1024) return n + " Б";
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1).replace(".", ",") + " КБ";
+    return (n / (1024 * 1024)).toFixed(1).replace(".", ",") + " МБ";
+  }
+
+  function mediaExt(mime) {
+    if (mime === "image/png") return ".png";
+    if (mime === "image/webp") return ".webp";
+    if (mime === "image/jpeg") return ".jpg";
+    return "";
+  }
+
+  // Имя, под которым фото/файл ляжет в «Загрузки».
+  function mediaFileName(media) {
+    if (media && media.name) return media.name;
+    const d = new Date();
+    const pad = (x) => String(x).padStart(2, "0");
+    const stamp = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}`;
+    return `photo_${stamp}${mediaExt(media && media.mime)}`;
+  }
+
+  function mediaDownloadUrl(id) {
+    return `/api/media/${encodeURIComponent(id)}?download=1&token=${encodeURIComponent(state.token || "")}`;
+  }
+
+  // «Сохранить»: в браузере — скачиваем blob и отдаём браузеру под настоящим
+  // именем; в Android-приложении — через мост saveFile (системные «Загрузки»).
+  async function saveMedia(media) {
+    if (!media || !media.id) return false;
+    const name = mediaFileName(media);
+    if (androidApp && typeof androidApp.saveFile === "function") {
+      try {
+        // Ссылка абсолютная: системный загрузчик Android не понимает путь «/api/…».
+        const absUrl = new URL(mediaDownloadUrl(media.id), location.href).href;
+        androidApp.saveFile(absUrl, name);
+        toast("Сохраняем в «Загрузки»…");
+        return true;
+      } catch (_) {}
+    }
+    try {
+      const res = await fetch(mediaDownloadUrl(media.id));
+      if (!res.ok) throw new Error(String(res.status));
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = name;
+      a.style.display = "none";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 8000);
+      toast("Сохранено: " + name);
+      return true;
+    } catch (_) {
+      if (androidApp) toast("Нажми и удерживай фото → «Сохранить изображение»");
+      else toast("Не удалось сохранить");
+      return false;
+    }
+  }
+
+  async function copyText(text) {
+    if (!text) return;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+        toast("Текст скопирован");
+        return;
+      }
+    } catch (_) {}
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      ta.remove();
+      toast("Текст скопирован");
+    } catch (_) {
+      toast("Не удалось скопировать");
+    }
+  }
+
+  // Короткая подпись сообщения для списка чатов и push («Фото», «Файл: …»).
+  function msgPreview(m) {
+    if (!m) return "";
+    if (m.text) return m.text;
+    if (m.media) return m.media.kind === "file" ? ("Файл: " + (m.media.name || "")) : "Фото";
+    return "";
   }
 
   const esc = (s) => String(s).replace(/[&<>"']/g, (c) => (
@@ -101,10 +260,12 @@
         : { username, password, display_name: display_name || username };
       const path = state.authMode === "login" ? "/api/login" : "/api/register";
       const data = await api(path, { method: "POST", body });
+      cacheClear();
       state.token = data.token;
       localStorage.setItem("syndicate_token", data.token);
       state.me = data.user;
-      await boot();
+      cacheSet(K.me, data.user);
+      bootWithRetry();
     } catch (ex) {
       err.textContent = ex.message;
     }
@@ -112,6 +273,9 @@
 
   function logout() {
     localStorage.removeItem("syndicate_token");
+    releaseScrollPin(false);
+    cacheClear();
+    try { if (window.caches) caches.delete("syndicate-media-v1"); } catch (_) {}
     state.token = null;
     state.me = null;
     state.chats = [];
@@ -123,26 +287,71 @@
 
   $("#btn-logout").addEventListener("click", logout);
 
-  async function boot() {
-    if (!state.me) state.me = await api("/api/me");
+  function showApp(me) {
     $("#auth-screen").classList.add("hidden");
     $("#app").classList.remove("hidden");
-    $("#me-name").textContent = state.me.display_name;
-    paintAvatar($("#me-avatar"), state.me.avatar_color, state.me.display_name);
-    state.chats = await api("/api/chats");
+    $("#me-name").textContent = me.display_name;
+    paintAvatar($("#me-avatar"), me.avatar_color, me.display_name, me.avatar);
+  }
+
+  async function boot() {
+    // 1. Мгновенно показываем то, что уже есть на устройстве (прошлый запуск или прошлый вход).
+    if (!state.me) state.me = cacheGet(K.me);
+    if (state.me) showApp(state.me);
+    if (!state.chats.length) {
+      const saved = cacheGet(K.chats);
+      if (Array.isArray(saved)) { state.chats = saved; renderChatList(); }
+    }
+    // 2. Свежее с сервера — двумя запросами параллельно (одна сетевая задержка вместо двух).
+    const fresh = await Promise.all([api("/api/me"), api("/api/chats")]);
+    state.me = fresh[0];
+    cacheSet(K.me, state.me);
+    showApp(state.me);
+    state.chats = fresh[1];
+    cacheSet(K.chats, state.chats);
     renderChatList();
     connectWs();
-    if (window.Notification && Notification.permission === "granted") paintNotify("on");
-    else if (window.Notification && Notification.permission === "denied") paintNotify("denied");
-    ensurePushSilently();
-    if (androidApp && androidApp.requestFcmToken) {
-      try { androidApp.requestFcmToken(); } catch (_) {}
+    if (androidApp) {
+      // «Включены» пишем, только когда система разрешает И телефон привязан к серверу.
+      refreshNotifyState();
+      if (androidApp.requestFcmToken) {
+        try { androidApp.requestFcmToken(); } catch (_) {}
+      }
+    } else if (window.Notification && Notification.permission === "denied") {
+      paintNotify("denied");
+    } else if (window.Notification && Notification.permission === "granted") {
+      // Разрешение есть, но подписки может не быть (потерялась, сменился ключ сервера,
+      // сервер переустановлен) — проверяем и при необходимости подписываемся заново.
+      subscribePush(false).catch(() => paintNotify("off"));
+    } else {
+      paintNotify("off");
     }
   }
 
-  function paintAvatar(el, color, name) {
-    el.style.background = color || "#527da3";
-    el.textContent = initials(name);
+  function paintAvatar(el, color, name, url) {
+    el.style.backgroundColor = color || "#527da3";
+    if (url) {
+      el.style.backgroundImage = `url("${url}")`;
+      el.style.backgroundSize = "cover";
+      el.style.backgroundPosition = "center";
+      el.textContent = "";
+      el.classList.add("has-photo");
+    } else {
+      el.style.backgroundImage = "";
+      el.textContent = initials(name);
+      el.classList.remove("has-photo");
+    }
+  }
+
+  // Готовый кусочек разметки для аватара: фото, если оно есть, иначе инициалы.
+  function avatarTag(user, fallbackName, fallbackColor) {
+    const color = (user && user.avatar_color) || fallbackColor || "#527da3";
+    const name = (user && user.display_name) || fallbackName || "?";
+    const url = user && user.avatar;
+    if (url) {
+      return `<div class="avatar has-photo" style="background-color:${esc(color)};background-image:url('${esc(url)}');background-size:cover;background-position:center"></div>`;
+    }
+    return `<div class="avatar" style="background-color:${esc(color)}">${esc(initials(name))}</div>`;
   }
 
   function renderChatList() {
@@ -166,19 +375,19 @@
       const title = chat.type === "direct"
         ? (otherMember(chat)?.display_name || "Чат")
         : chat.title;
-      const color = chat.type === "direct"
-        ? (otherMember(chat)?.avatar_color || "#527da3")
-        : "#5e8bb5";
+      const other = chat.type === "direct" ? otherMember(chat) : null;
+      const color = other ? (other.avatar_color || "#527da3") : "#5e8bb5";
+      const avHtml = avatarTag(other, title, color);
       const preview = last
         ? (last.user_id === state.me.id
             ? "Ты: "
-            : (chat.type === "group" ? last.author_name.split(" ")[0] + ": " : "")) + last.text
+            : (chat.type === "group" ? last.author_name.split(" ")[0] + ": " : "")) + (msgPreview(last) || "Сообщение")
         : "Нет сообщений";
       const online = chat.type === "direct" && otherMember(chat)?.online;
 
       row.innerHTML = `
         <div class="avatar-wrap">
-          <div class="avatar" style="background:${color}">${esc(initials(title))}</div>
+          ${avHtml}
           ${online ? '<div class="dot-online"></div>' : ""}
         </div>
         <div class="row-body">
@@ -197,25 +406,50 @@
   }
 
   let searchTimer = null;
-  $("#search").addEventListener("input", (e) => {
-    const q = e.target.value.trim();
+  let peopleSeq = 0;
+
+  // Пока поле пустое — показываем ВСЕХ, кто зарегистрирован: человека можно
+  // найти по имени, не зная логина. Как только печатают — ищем по каждому
+  // слову в имени и логине (регистр и «ё» не важны).
+  async function loadPeople(q) {
+    const seq = ++peopleSeq;
+    try {
+      const people = await api("/api/users?q=" + encodeURIComponent(q || ""));
+      if (seq !== peopleSeq) return;
+      state.people = people;
+      renderPeople(people, q || "");
+    } catch (err) { console.error(err); }
+  }
+
+  function onSearchInput() {
+    const q = $("#search").value.trim();
     clearTimeout(searchTimer);
-    if (!q) { $("#people").classList.add("hidden"); return; }
-    searchTimer = setTimeout(async () => {
-      try {
-        const people = await api("/api/users?q=" + encodeURIComponent(q));
-        state.people = people;
-        renderPeople(people);
-      } catch (err) { console.error(err); }
-    }, 220);
+    if (!q) { loadPeople(""); return; }
+    searchTimer = setTimeout(() => loadPeople(q), 220);
+  }
+  $("#search").addEventListener("input", onSearchInput);
+  $("#search").addEventListener("focus", () => {
+    if (!$("#search").value.trim()) loadPeople("");
   });
 
-  function renderPeople(people) {
+  function renderPeople(people, query) {
     const box = $("#people");
     box.classList.remove("hidden");
     box.innerHTML = "";
+    const note = document.createElement("div");
+    note.className = "people-note";
+    note.textContent = query
+      ? "Нашли по запросу «" + query + "»: " + people.length
+      : "Все участники: " + people.length;
+    box.appendChild(note);
     if (!people.length) {
-      box.innerHTML = '<div class="empty-state" style="font-size:13px">Никого не нашли</div>';
+      const empty = document.createElement("div");
+      empty.className = "empty-state";
+      empty.style.fontSize = "13px";
+      empty.innerHTML = query
+        ? "Никого не нашли.<br><span class=\"muted\">Попробуй другое имя или фамилию — поиск идёт по имени и по логину.</span>"
+        : "Пока никто не зарегистрировался";
+      box.appendChild(empty);
       return;
     }
     for (const p of people) {
@@ -223,7 +457,7 @@
       row.className = "row";
       row.innerHTML = `
         <div class="avatar-wrap">
-          <div class="avatar" style="background:${p.avatar_color}">${esc(initials(p.display_name))}</div>
+          ${avatarTag(p)}
           ${p.online ? '<div class="dot-online"></div>' : ""}
         </div>
         <div class="row-body">
@@ -242,9 +476,11 @@
   }
 
   async function openChat(chatId) {
+    saveScroll(); // запомнить, где читали предыдущий чат
     state.activeId = chatId;
     const chat = state.chats.find((c) => c.id === chatId);
     if (!chat) return;
+    const seq = ++state.openSeq;
 
     $("#chat-pane").classList.remove("empty");
     $("#chat-pane").classList.add("open");
@@ -253,19 +489,200 @@
 
     const title = chat.type === "direct" ? (otherMember(chat)?.display_name || "Чат") : chat.title;
     $("#chat-title").textContent = title;
+    const headPeer = chat.type === "direct" ? otherMember(chat) : null;
     paintAvatar($("#chat-avatar"),
-      chat.type === "direct" ? otherMember(chat)?.avatar_color : "#5e8bb5", title);
+      headPeer ? headPeer.avatar_color : "#5e8bb5", title, headPeer ? headPeer.avatar : null);
     $("#chat-subtitle").textContent = chatSubtitle(chat);
     const typingEl = $("#typing");
     if (typingEl) typingEl.innerHTML = "";
+    state.replyTo = null;
+    state.pendingImage = null;
+    state.pendingFile = null;
+    $("#attach-menu")?.classList.add("hidden");
+    paintComposerPreview();
 
-    const messages = await api(`/api/chats/${chatId}/messages`);
-    renderMessages(messages);
+    const box = $("#messages");
+    const cached = cacheGet(K.msgs(chatId));
+    const saved = cacheGet(K.pos(chatId));
+
+    // 1. Сразу показываем переписку из кеша — на том же месте, где её читали.
+    if (Array.isArray(cached) && cached.length) {
+      renderMessages(cached, saved ? { position: saved } : undefined);
+    } else {
+      box.innerHTML = '<div class="empty-state" style="font-size:13px;margin-top:24px">Загружаем...</div>';
+    }
+    // Держим место, пока доезжает раскладка: догружаются картинки, выезжает
+    // панель чата на телефоне, применяется шрифт. Отпускаем, как только
+    // пользователь сам начал листать.
+    pinScroll(chatId, saved || { bottom: true });
+
+    // 2. Свежие сообщения с сервера (если пришли новые — перерисуем, не потеряв место).
+    let messages = null;
+    try {
+      messages = await api(`/api/chats/${chatId}/messages`);
+    } catch (_) {
+      // нет связи — остаёмся на том, что показали из кеша (при 401 api() уже разлогинил)
+      if (seq === state.openSeq && !(Array.isArray(cached) && cached.length)) {
+        box.innerHTML = '<div class="empty-state" style="font-size:13px;margin-top:24px">Нет связи с сервером</div>';
+      }
+      return;
+    }
+    if (seq !== state.openSeq) return; // пока ждали, открыли другой чат
+    const same = Array.isArray(cached) && cached.length === messages.length &&
+      (!messages.length || cached[cached.length - 1].id === messages[messages.length - 1].id);
+    if (!same) {
+      // Если якорь ещё держится — берём именно его (а не то, куда успела уехать
+      // раскладка к моменту ответа сервера).
+      const keep = (scrollPin && scrollPin.chatId === chatId) ? scrollPin.pos
+        : (box.querySelector(".msg") ? scrollPos(box) : saved) || { bottom: true };
+      renderMessages(messages, { position: keep });
+      pinScroll(chatId, keep);
+    }
+    cacheSet(K.msgs(chatId), messages);
     markRead(chatId, messages.length ? messages[messages.length - 1].id : 0);
     renderChatList();
   }
 
-  function renderMessages(messages) {
+  /* ---- место чтения: сохраняем по сообщению-якорю (номер + сдвиг от верха экрана),
+     а не по «пикселю», чтобы позиция не съезжала, если выше что-то добавилось. ---- */
+  function scrollPos(box) {
+    const br = box.getBoundingClientRect();
+    const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+    let anchorId = null, anchorOffset = 0;
+    for (const el of box.querySelectorAll(".msg")) {
+      const r = el.getBoundingClientRect();
+      if (r.bottom > br.top) {
+        anchorId = Number(el.dataset.id);
+        anchorOffset = Math.round(r.top - br.top);
+        break;
+      }
+    }
+    return { top: Math.round(box.scrollTop), bottom: atBottom, anchorId, anchorOffset };
+  }
+
+  function applyScrollPos(box, pos) {
+    if (!pos || pos.bottom) { box.scrollTop = box.scrollHeight; return; }
+    if (pos.anchorId) {
+      const el = box.querySelector(`.msg[data-id="${Number(pos.anchorId)}"]`);
+      if (el) {
+        const delta = el.getBoundingClientRect().top - box.getBoundingClientRect().top - (pos.anchorOffset || 0);
+        box.scrollTop = Math.max(0, box.scrollTop + delta);
+        return;
+      }
+    }
+    box.scrollTop = pos.top || 0;
+  }
+
+  /* ---- «приколотая» позиция. Пока чат открывается, лента может ещё
+     перестраиваться (грузится фото, на телефоне выезжает панель). В это время
+     позицию не сохраняем (иначе промежуточный кадр перетрёт запомненное место)
+     и повторно ставим якорь на место, пока пользователь не начал листать сам. */
+  let scrollPin = null;
+
+  function releaseScrollPin(save) {
+    if (!scrollPin) return;
+    clearInterval(scrollPin.timer);
+    if (scrollPin.onLoad) $("#messages").removeEventListener("load", scrollPin.onLoad, true);
+    scrollPin = null;
+    if (save !== false) saveScrollNow();
+  }
+
+  function pinScroll(chatId, pos) {
+    if (scrollPin) { clearInterval(scrollPin.timer); scrollPin = null; }
+    const box = $("#messages");
+    if (!pos || !box || state.activeId !== chatId) return;
+    const pin = { chatId, pos };
+    scrollPin = pin;
+    applyScrollPos(box, pos);
+    let left = 30; // ~1,5 секунды
+    // фото догружается — высота ленты меняется, возвращаем якорь на место
+    pin.onLoad = () => {
+      if (scrollPin !== pin) return;
+      applyScrollPos(box, pin.pos);
+      left = Math.max(left, 12);
+    };
+    box.addEventListener("load", pin.onLoad, true);
+    pin.timer = setInterval(() => {
+      if (scrollPin !== pin) return;
+      if (state.activeId !== pin.chatId || --left <= 0) { releaseScrollPin(); return; }
+      applyScrollPos(box, pin.pos);
+    }, 50);
+  }
+
+  // пользователь сам листает — якорь больше не нужен
+  ["touchstart", "wheel", "pointerdown"].forEach((ev) => {
+    $("#messages").addEventListener(ev, () => releaseScrollPin(), { passive: true });
+  });
+  document.addEventListener("keydown", (e) => {
+    if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End"].includes(e.key)) releaseScrollPin();
+  });
+
+  let scrollTimer = null;
+  function saveScroll() {
+    if (scrollPin) return; // ещё идёт раскладка — запомненное место не трогаем
+    saveScrollNow();
+  }
+  function saveScrollNow() {
+    const id = state.activeId;
+    if (!id) return;
+    const box = $("#messages");
+    if (!box || !box.querySelector(".msg")) return;
+    cacheSet(K.pos(id), scrollPos(box));
+  }
+  $("#messages").addEventListener("scroll", () => {
+    clearTimeout(scrollTimer);
+    scrollTimer = setTimeout(saveScroll, 120);
+  }, { passive: true });
+  // Свернули приложение на Android — закрываем сокет сами: WebView в фоне засыпает,
+  // соединение тихо умирает, а сервер считает телефон «в сети» и не шлёт FCM-уведомление.
+  // Вернулись — сразу переподключаемся и догружаем то, что пришло, пока нас не было.
+  function suspendSocket() {
+    saveScroll();
+    wsSuspend = true;
+    if (state.ws) { try { state.ws.close(); } catch (_) {} }
+  }
+  function resumeSocket() {
+    if (!state.token) return;
+    wsSuspend = false;
+    const ws = state.ws;
+    // pong ходит раз в 20 с. Тишина дольше 25 с — сокет уже мёртв (телефон спал,
+    // сеть сменилась), переподключаемся сразу, не дожидаясь минутного порога.
+    const stale = !!ws && ws.readyState === 1 && (Date.now() - wsLastSeen > 25000);
+    if (!ws || ws.readyState > 1 || stale) {
+      if (ws) { try { ws.close(); } catch (_) {} }
+      state.ws = null;
+      connectWs();
+    }
+    resync();
+  }
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") {
+      if (androidApp) suspendSocket(); else saveScroll();
+    } else {
+      resumeSocket();
+    }
+  });
+  window.addEventListener("pagehide", saveScroll);
+  // В Android WebView событие видимости приходит не всегда (особенно с выключенным
+  // экраном). Ловим ещё и возврат фокуса/показ страницы, и первое касание: если
+  // сокет спал (wsSuspend) или молчит дольше нормы — поднимаем его немедленно,
+  // чтобы сообщения не ждали следующего ping-цикла.
+  function wakeSocket() {
+    if (document.hidden) return;
+    if (wsSuspend) { resumeSocket(); return; }
+    const ws = state.ws;
+    if (ws && ws.readyState === 1 && Date.now() - wsLastSeen > 25000) resumeSocket();
+  }
+  window.addEventListener("focus", wakeSocket);
+  window.addEventListener("pageshow", wakeSocket);
+  document.addEventListener("pointerdown", wakeSocket, { passive: true, capture: true });
+  setInterval(wakeSocket, 5000);
+  // Android-мост дёргает это из onPause()/onResume(): событие видимости в WebView
+  // приходит не всегда, а «свернули / вернули» приложение — всегда.
+  window.__syndicatePaused = suspendSocket;
+  window.__syndicateResumed = () => { resumeSocket(); refreshNotifyState(); };
+
+  function renderMessages(messages, options = {}) {
     const box = $("#messages");
     box.innerHTML = "";
     let prev = null;
@@ -281,7 +698,12 @@
         dayLabel(prev.created_at) === dayLabel(m.created_at)));
       prev = m;
     }
-    box.scrollTop = box.scrollHeight;
+    if (options.position) applyScrollPos(box, options.position);
+    else box.scrollTop = box.scrollHeight;
+  }
+
+  function mediaSrc(id) {
+    return `/api/media/${encodeURIComponent(id)}?token=${encodeURIComponent(state.token || "")}`;
   }
 
   function bubble(m, cont) {
@@ -289,28 +711,70 @@
     const wrap = document.createElement("div");
     wrap.className = "msg" + (own ? " own" : "") + (cont ? " cont" : "");
     wrap.dataset.id = m.id;
+    wrap.dataset.uid = m.user_id;
 
     const av = document.createElement("div");
     av.className = "avatar";
-    av.style.background = m.author_color || "#527da3";
-    av.textContent = initials(m.author_name);
+    paintAvatar(av, m.author_color, m.author_name, m.author_avatar);
 
     const b = document.createElement("div");
     b.className = "bubble";
     const chat = state.chats.find((c) => c.id === m.chat_id);
     const showAuthor = !own && chat && chat.type === "group" && !cont;
-    b.innerHTML = (showAuthor
-      ? `<div class="author" style="color:${m.author_color}">${esc(m.author_name)}</div>` : "") +
-      `<span>${esc(m.text)}</span>` +
-      `<span class="meta">${fmtTime(m.created_at)}${own ? " ✓" : ""}</span>`;
+
+    let html = "";
+    if (showAuthor) {
+      html += `<div class="author" style="color:${esc(m.author_color)}">${esc(m.author_name)}</div>`;
+    }
+    if (m.forward_from) {
+      html += `<div class="forwarded">Переслано от ${esc(m.forward_from)}</div>`;
+    }
+    if (m.reply_to) {
+      html += `<div class="quote" data-reply="${Number(m.reply_to.id)}">` +
+        `<div class="quote-author">${esc(m.reply_to.author_name)}</div>` +
+        `<div class="quote-text">${esc(m.reply_to.text || "Фото")}</div></div>`;
+    }
+    if (m.media && m.media.kind === "file") {
+      html += `<div class="file-card">` +
+        `<div class="file-icon">📄</div>` +
+        `<div class="file-body"><div class="file-name">${esc(m.media.name || "Файл")}</div>` +
+        `<div class="file-size">${fmtSize(m.media.size)}</div></div>` +
+        `<button type="button" class="file-btn file-save" title="Сохранить файл">⬇</button>` +
+        `<button type="button" class="file-btn file-fwd" title="Переслать">↪</button></div>`;
+    } else if (m.media) {
+      html += `<div class="photo"><img src="${esc(mediaSrc(m.media.id))}" alt="Фото" loading="lazy"` +
+        (m.media.width ? ` width="${Number(m.media.width)}" height="${Number(m.media.height)}"` : "") +
+        `></div>`;
+    }
+    if (m.text) html += `<span class="text">${esc(m.text)}</span>`;
+    html += `<span class="meta">${fmtTime(m.created_at)}${own ? " ✓" : ""}` +
+      `<button type="button" class="reply-btn" title="Ответить">↩</button></span>`;
+    b.innerHTML = html;
+
+    const quote = b.querySelector(".quote");
+    if (quote) quote.addEventListener("click", () => jumpToMessage(Number(quote.dataset.reply)));
+    const photo = b.querySelector(".photo img");
+    if (photo) photo.addEventListener("click", () => openLightbox(photo.src, m.media, m));
+    const fileCard = b.querySelector(".file-card");
+    if (fileCard) {
+      const media = m.media;
+      fileCard.querySelector(".file-body").addEventListener("click", () => saveMedia(media));
+      fileCard.querySelector(".file-save").addEventListener("click", (e) => { e.stopPropagation(); saveMedia(media); });
+      fileCard.querySelector(".file-fwd").addEventListener("click", (e) => { e.stopPropagation(); openForward(m); });
+    }
+    const replyBtn = b.querySelector(".reply-btn");
+    if (replyBtn) replyBtn.addEventListener("click", (e) => { e.stopPropagation(); startReply(m); });
 
     wrap.appendChild(av);
     wrap.appendChild(b);
+    bindLongPress(wrap, m);
     return wrap;
   }
 
-  function appendMessage(m) {
+  function appendMessage(m, opts = {}) {
     const box = $("#messages");
+    // Одно и то же сообщение может прийти дважды: эхом WebSocket и ответом на отправку.
+    if (box.querySelector(`.msg[data-id="${Number(m.id)}"]`)) return false;
     const near = box.scrollHeight - box.scrollTop - box.clientHeight < 160;
     const lastSep = box.querySelector(".day-sep:last-of-type");
     if (!lastSep || lastSep.textContent !== dayLabel(m.created_at)) {
@@ -320,21 +784,299 @@
       box.appendChild(sep);
     }
     box.appendChild(bubble(m, false));
-    if (near || m.user_id === state.me.id) box.scrollTop = box.scrollHeight;
+    if (!opts.quiet) { // quiet — догрузка пропущенного после обрыва, место чтения не трогаем
+      if (m.user_id === state.me.id) releaseScrollPin(false);
+      if (near || m.user_id === state.me.id) box.scrollTop = box.scrollHeight;
+    }
+    return true;
+  }
+
+  function startReply(m) {
+    state.replyTo = {
+      id: m.id,
+      author_name: m.author_name,
+      text: m.text || (m.media ? (m.media.kind === "file" ? "Файл: " + (m.media.name || "") : "Фото") : ""),
+    };
+    paintComposerPreview();
+    const input = $("#composer-input");
+    if (input) input.focus();
+  }
+
+  function jumpToMessage(id) {
+    releaseScrollPin(false);
+    const el = document.querySelector(`#messages .msg[data-id="${Number(id)}"]`);
+    if (!el) return;
+    if (el.scrollIntoView) el.scrollIntoView({ block: "center", behavior: "smooth" });
+    el.classList.add("flash");
+    setTimeout(() => el.classList.remove("flash"), 1200);
+  }
+
+  let actionMessage = null;
+
+  // Долгое нажатие / двойной клик по сообщению — меню действий:
+  // ответить, переслать, сохранить вложение, скопировать текст.
+  function openMessageActions(m) {
+    actionMessage = m;
+    const sheet = $("#msg-actions");
+    if (!sheet) return;
+    const hasMedia = !!m.media;
+    const saveBtn = sheet.querySelector('[data-act="save"]');
+    saveBtn.classList.toggle("hidden", !hasMedia);
+    if (hasMedia) saveBtn.textContent = m.media.kind === "file" ? "⬇ Сохранить файл" : "⬇ Сохранить фото";
+    sheet.querySelector('[data-act="copy"]').classList.toggle("hidden", !m.text);
+    sheet.classList.remove("hidden");
+  }
+
+  function closeMessageActions() {
+    $("#msg-actions")?.classList.add("hidden");
+    actionMessage = null;
+  }
+
+  $("#msg-actions")?.addEventListener("click", (e) => {
+    if (e.target.id === "msg-actions") { closeMessageActions(); return; }
+    const btn = e.target.closest("[data-act]");
+    if (!btn || !actionMessage) return;
+    const m = actionMessage;
+    const act = btn.dataset.act;
+    closeMessageActions();
+    if (act === "reply") startReply(m);
+    else if (act === "forward") openForward(m);
+    else if (act === "save") saveMedia(m.media);
+    else if (act === "copy") copyText(m.text);
+  });
+
+  function bindLongPress(el, m) {
+    let timer = null;
+    const cancel = () => { clearTimeout(timer); timer = null; };
+    const skip = (target) => target && target.closest &&
+      target.closest(".quote, .photo img, .reply-btn, .file-card");
+    el.addEventListener("touchstart", (e) => {
+      if (skip(e.target)) return;
+      cancel();
+      timer = setTimeout(() => { timer = null; openMessageActions(m); }, 520);
+    }, { passive: true });
+    el.addEventListener("touchend", cancel);
+    el.addEventListener("touchmove", cancel);
+    el.addEventListener("touchcancel", cancel);
+    el.addEventListener("dblclick", (e) => {
+      if (skip(e.target)) return;
+      openMessageActions(m);
+    });
+  }
+
+  let lightboxMedia = null;
+  let lightboxMessage = null;
+
+  function openLightbox(src, media, message) {
+    const box = $("#lightbox");
+    const img = $("#lightbox-img");
+    if (!box || !img) return;
+    lightboxMedia = media || null;
+    lightboxMessage = message || null;
+    img.src = src;
+    const actions = $("#lightbox-actions");
+    if (actions) actions.classList.toggle("hidden", !media);
+    box.classList.remove("hidden");
+  }
+
+  function closeLightbox() {
+    const box = $("#lightbox");
+    const img = $("#lightbox-img");
+    if (box) box.classList.add("hidden");
+    if (img) img.src = "";
+    lightboxMedia = null;
+    lightboxMessage = null;
+  }
+
+  $("#lightbox")?.addEventListener("click", (e) => {
+    if (e.target && e.target.id !== "lightbox-img") closeLightbox();
+  });
+  $("#lightbox-close")?.addEventListener("click", closeLightbox);
+  $("#lightbox-save")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (lightboxMedia) saveMedia(lightboxMedia);
+  });
+  $("#lightbox-forward")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const m = lightboxMessage;
+    closeLightbox();
+    if (m) openForward(m);
+  });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeLightbox(); });
+
+  function paintComposerPreview() {
+    const box = $("#composer-preview");
+    if (!box) return;
+    let html = "";
+    if (state.replyTo) {
+      html += `<div class="chip reply-chip">` +
+        `<div class="chip-body"><div class="chip-head">Ответ: ${esc(state.replyTo.author_name)}</div>` +
+        `<div class="chip-text">${esc(state.replyTo.text || "Фото")}</div></div>` +
+        `<button type="button" class="chip-cancel" data-cancel="reply" title="Отменить ответ">✕</button></div>`;
+    }
+    if (state.pendingImage) {
+      html += `<div class="chip photo-chip">` +
+        `<img class="chip-photo" src="${esc(state.pendingImage.dataUrl)}" alt="">` +
+        `<div class="chip-body"><div class="chip-head">Фото прикреплено</div></div>` +
+        `<button type="button" class="chip-cancel" data-cancel="photo" title="Убрать фото">✕</button></div>`;
+    }
+    if (state.pendingFile) {
+      html += `<div class="chip file-chip">` +
+        `<div class="file-icon">📄</div>` +
+        `<div class="chip-body"><div class="chip-head">Файл прикреплён</div>` +
+        `<div class="chip-text">${esc(state.pendingFile.name)} · ${fmtSize(state.pendingFile.size)}</div></div>` +
+        `<button type="button" class="chip-cancel" data-cancel="file" title="Убрать файл">✕</button></div>`;
+    }
+    box.innerHTML = html;
+    box.classList.toggle("hidden", !html);
+  }
+
+  $("#composer-preview")?.addEventListener("click", (e) => {
+    const btn = e.target.closest(".chip-cancel");
+    if (!btn) return;
+    if (btn.dataset.cancel === "reply") state.replyTo = null;
+    if (btn.dataset.cancel === "photo") state.pendingImage = null;
+    if (btn.dataset.cancel === "file") state.pendingFile = null;
+    paintComposerPreview();
+  });
+
+  function resizePhotoFile(file, maxSide = 1600, quality = 0.82) {
+    return new Promise((resolve, reject) => {
+      const blobUrl = URL.createObjectURL(file);
+      const img = new Image();
+      img.onload = () => {
+        try {
+          let w = img.naturalWidth, h = img.naturalHeight;
+          const k = Math.min(1, maxSide / Math.max(w, h));
+          w = Math.max(1, Math.round(w * k));
+          h = Math.max(1, Math.round(h * k));
+          const canvas = document.createElement("canvas");
+          canvas.width = w;
+          canvas.height = h;
+          canvas.getContext("2d").drawImage(img, 0, 0, w, h);
+          URL.revokeObjectURL(blobUrl);
+          resolve({ dataUrl: canvas.toDataURL("image/jpeg", quality), width: w, height: h });
+        } catch (err) {
+          URL.revokeObjectURL(blobUrl);
+          reject(err);
+        }
+      };
+      img.onerror = () => {
+        URL.revokeObjectURL(blobUrl);
+        reject(new Error("Не удалось прочитать картинку"));
+      };
+      img.src = blobUrl;
+    });
+  }
+
+  const MAX_FILE_MB = 20;
+
+  // Скрепка открывает выбор: «Фото» (сжимается, как раньше) или «Файл» (любой).
+  $("#composer-photo")?.addEventListener("click", () => {
+    if (!state.activeId) return;
+    $("#attach-menu")?.classList.toggle("hidden");
+  });
+  $("#attach-photo")?.addEventListener("click", () => {
+    $("#attach-menu")?.classList.add("hidden");
+    $("#composer-file")?.click();
+  });
+  $("#attach-file")?.addEventListener("click", () => {
+    $("#attach-menu")?.classList.add("hidden");
+    $("#composer-anyfile")?.click();
+  });
+
+  $("#composer-file")?.addEventListener("change", async (e) => {
+    const file = e.target.files && e.target.files[0];
+    e.target.value = "";
+    if (!file) return;
+    try {
+      state.pendingImage = await resizePhotoFile(file);
+      paintComposerPreview();
+    } catch (_) {}
+  });
+
+  // «Файл»: картинку всё равно уменьшаем (как фото), остальное — как есть.
+  $("#composer-anyfile")?.addEventListener("change", async (e) => {
+    const file = e.target.files && e.target.files[0];
+    e.target.value = "";
+    if (!file) return;
+    const type = file.type || "";
+    if (type.startsWith("image/") && !type.includes("svg")) {
+      try {
+        state.pendingImage = await resizePhotoFile(file);
+        paintComposerPreview();
+        return;
+      } catch (_) { /* не прочиталась как картинка — шлём файлом */ }
+    }
+    if (file.size > MAX_FILE_MB * 1024 * 1024) {
+      toast("Файл больше " + MAX_FILE_MB + " МБ");
+      return;
+    }
+    state.pendingFile = { file, name: file.name || "файл", size: file.size };
+    paintComposerPreview();
+  });
+
+  // Загрузка файла: тело запроса — сам файл, без base64 (20 МБ = 20 МБ).
+  async function uploadChatFile(chatId, blob, params) {
+    const res = await fetch(`/api/chats/${chatId}/files?${params.toString()}`, {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer " + (state.token || ""),
+        "Content-Type": "application/octet-stream",
+      },
+      body: blob,
+    });
+    const data = await res.json().catch(() => null);
+    if (res.status === 401) { logout(); throw new Error("Сессия истекла, войди заново"); }
+    if (!res.ok) throw new Error((data && data.detail) || "Файл не отправился");
+    return data;
   }
 
   $("#composer-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const input = $("#composer-input");
     const text = input.value.trim();
-    if (!text || !state.activeId) return;
+    const image = state.pendingImage;
+    const file = state.pendingFile;
+    const reply = state.replyTo;
+    if ((!text && !image && !file) || !state.activeId) return;
     input.value = "";
+    state.pendingImage = null;
+    state.pendingFile = null;
+    state.replyTo = null;
+    paintComposerPreview();
+    const chatId = state.activeId;
     try {
-      await api(`/api/chats/${state.activeId}/messages`, {
-        method: "POST", body: { text },
-      });
+      let sent;
+      if (file) {
+        const params = new URLSearchParams({ name: file.name, text });
+        if (reply) params.set("reply_to", String(reply.id));
+        sent = await uploadChatFile(chatId, file.file, params);
+      } else {
+        const body = { text };
+        if (image) {
+          body.image = image.dataUrl;
+          body.width = image.width;
+          body.height = image.height;
+        }
+        if (reply) body.reply_to = reply.id;
+        sent = await api(`/api/chats/${chatId}/messages`, { method: "POST", body });
+      }
+      // Не ждём, пока сообщение вернётся эхом по WebSocket (на умершем сокете —
+      // никогда): показываем сразу по ответу сервера. Если эхо уже успело прийти,
+      // appendMessage увидит дубликат и ничего не добавит.
+      if (sent && sent.id && state.activeId === chatId && appendMessage(sent)) {
+        const chat = state.chats.find((c) => c.id === chatId);
+        if (chat) chat.last_message = sent;
+        renderChatList();
+      }
     } catch (err) {
       input.value = text;
+      if (image) state.pendingImage = image;
+      if (file) state.pendingFile = file;
+      if (reply) state.replyTo = reply;
+      paintComposerPreview();
+      toast(err.message || "Сообщение не отправилось");
       console.error(err);
     }
   });
@@ -348,6 +1090,8 @@
   });
 
   $("#btn-back").addEventListener("click", () => {
+    saveScroll();
+    releaseScrollPin(false);
     $("#chat-pane").classList.remove("open");
     state.activeId = null;
     renderChatList();
@@ -363,23 +1107,93 @@
     } catch (_) {}
   }
 
+  let wsRetryTimer = null;
+  let wsRetryDelay = 1000;
+  let wsLastSeen = 0;   // когда последний раз что-то пришло от сервера (pong, событие)
+  let wsSuspend = false; // Android: приложение свёрнуто, сокет закрыт намеренно
+
   function connectWs() {
-    if (!state.token) return;
+    if (!state.token || wsSuspend) return;
+    if (state.ws && (state.ws.readyState === 0 || state.ws.readyState === 1)) return;
     const proto = location.protocol === "https:" ? "wss" : "ws";
     const ws = new WebSocket(
       `${proto}://${location.host}/ws?token=${encodeURIComponent(state.token)}`);
     state.ws = ws;
+    wsLastSeen = Date.now();
 
+    ws.onopen = () => {
+      wsLastSeen = Date.now();
+      wsRetryDelay = 1000;
+      try { ws.send(JSON.stringify({ type: "ping" })); } catch (_) {}
+      // Пока соединения не было, сообщения могли прийти — догружаем список и открытый чат.
+      resync();
+    };
     ws.onmessage = (event) => {
+      wsLastSeen = Date.now();
       let data;
       try { data = JSON.parse(event.data); } catch (_) { return; }
       handleEvent(data);
     };
     ws.onclose = () => {
+      if (state.ws !== ws) return; // это старый сокет, уже заменённый новым
       state.ws = null;
-      if (state.token) setTimeout(connectWs, 2000);
+      if (!state.token || wsSuspend) return;
+      clearTimeout(wsRetryTimer);
+      wsRetryTimer = setTimeout(connectWs, wsRetryDelay);
+      wsRetryDelay = Math.min(wsRetryDelay * 2, 10000);
     };
     ws.onerror = () => { try { ws.close(); } catch (_) {} };
+  }
+
+  // Мобильная сеть молча роняет соединение: readyState ещё OPEN, а сервер уже не слышит.
+  // Поэтому раз в 20 секунд стучимся (сервер отвечает pong), а если минуту тишины —
+  // закрываем сокет и переподключаемся; resync() после подключения догрузит пропущенное.
+  const WS_PING_MS = 20000;
+  const WS_DEAD_MS = 60000;
+  setInterval(() => {
+    const ws = state.ws;
+    if (!ws || ws.readyState !== 1) return;
+    if (Date.now() - wsLastSeen > WS_DEAD_MS) {
+      try { ws.close(); } catch (_) {}
+      return;
+    }
+    try { ws.send(JSON.stringify({ type: "ping" })); } catch (_) { try { ws.close(); } catch (_) {} }
+  }, WS_PING_MS);
+
+  // Догрузить то, что пришло, пока WebSocket был недоступен: список чатов и открытый чат.
+  let resyncTimer = null;
+  function resync() {
+    clearTimeout(resyncTimer);
+    resyncTimer = setTimeout(() => { resyncNow().catch(() => {}); }, 30);
+  }
+  async function resyncNow() {
+    if (!state.token) return;
+    try {
+      const chats = await api("/api/chats");
+      state.chats = chats;
+      cacheSet(K.chats, chats);
+      renderChatList();
+    } catch (_) {}
+    await syncActiveChat();
+  }
+  async function syncActiveChat() {
+    const chatId = state.activeId;
+    if (!chatId) return;
+    let messages;
+    try { messages = await api(`/api/chats/${chatId}/messages`); } catch (_) { return; }
+    if (state.activeId !== chatId) return;
+    const box = $("#messages");
+    const have = new Set(Array.from(box.querySelectorAll(".msg")).map((el) => Number(el.dataset.id)));
+    const fresh = messages.filter((m) => !have.has(m.id)).sort((a, b) => a.id - b.id);
+    if (fresh.length) {
+      const near = box.scrollHeight - box.scrollTop - box.clientHeight < 160;
+      fresh.forEach((m) => appendMessage(m, { quiet: true }));
+      if (near) box.scrollTop = box.scrollHeight;
+      const last = messages[messages.length - 1];
+      if (last) markRead(chatId, last.id);
+    }
+    cacheSet(K.msgs(chatId), messages);
+    renderChatList();
   }
 
   function upsertChat(chat) {
@@ -394,7 +1208,7 @@
       const chat = state.chats.find((c) => c.id === msg.chat_id);
       const isActive = state.activeId === msg.chat_id;
       if (msg.user_id !== state.me.id) {
-        notifyIncoming(chat ? chat.title : msg.author_name, msg.text);
+        notifyIncoming(chat ? chat.title : msg.author_name, msgPreview(msg) || "Сообщение");
       }
       if (chat) {
         chat.last_message = msg;
@@ -414,6 +1228,8 @@
         notifyIncoming("Новый участник", data.user.display_name + " присоединился к синдикату");
       }
       renderChatList();
+    } else if (data.type === "user_update") {
+      applyUserUpdate(data.user);
     } else if (data.type === "typing") {
       if (data.chat_id === state.activeId && data.user_id !== state.me.id) {
         showTyping(data.chat_id, data.name);
@@ -428,6 +1244,93 @@
       renderChatList();
     }
   }
+
+  function applyUserUpdate(user) {
+    if (!user) return;
+    if (state.me && user.id === state.me.id) {
+      state.me = Object.assign({}, state.me, user);
+      paintAvatar($("#me-avatar"), state.me.avatar_color, state.me.display_name, state.me.avatar);
+    }
+    for (const chat of state.chats) {
+      const member = chat.members.find((m) => m.id === user.id);
+      if (member) Object.assign(member, user);
+    }
+    renderChatList();
+    const active = state.chats.find((c) => c.id === state.activeId);
+    if (active) {
+      if (active.type === "direct") {
+        const peer = otherMember(active);
+        if (peer && peer.id === user.id) {
+          paintAvatar($("#chat-avatar"), peer.avatar_color, peer.display_name, peer.avatar);
+        }
+      }
+      document.querySelectorAll(`.msg[data-uid="${user.id}"] .avatar`).forEach((el) => {
+        paintAvatar(el, user.avatar_color, user.display_name, user.avatar);
+      });
+    }
+  }
+
+  /* Фото профиля. Клик по своему аватару открывает выбор файла, картинка
+     обрезается в квадрат 256×256 и уходит на сервер. */
+  const avatarInput = document.createElement("input");
+  avatarInput.type = "file";
+  avatarInput.accept = "image/*";
+  avatarInput.style.display = "none";
+  document.body.appendChild(avatarInput);
+
+  function flashMeStatus(text) {
+    const el = $("#me-status");
+    if (!el) return;
+    el.textContent = text;
+    setTimeout(() => { if (el.textContent === text) el.textContent = "в сети"; }, 3000);
+  }
+
+  function resizeAvatarFile(file) {
+    return new Promise((resolve, reject) => {
+      const blobUrl = URL.createObjectURL(file);
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const side = Math.min(img.naturalWidth, img.naturalHeight);
+          const canvas = document.createElement("canvas");
+          canvas.width = 256;
+          canvas.height = 256;
+          const ctx = canvas.getContext("2d");
+          ctx.drawImage(img,
+            (img.naturalWidth - side) / 2, (img.naturalHeight - side) / 2, side, side,
+            0, 0, 256, 256);
+          URL.revokeObjectURL(blobUrl);
+          resolve(canvas.toDataURL("image/jpeg", 0.86));
+        } catch (err) {
+          URL.revokeObjectURL(blobUrl);
+          reject(err);
+        }
+      };
+      img.onerror = () => {
+        URL.revokeObjectURL(blobUrl);
+        reject(new Error("Не удалось прочитать картинку"));
+      };
+      img.src = blobUrl;
+    });
+  }
+
+  $("#me-avatar")?.addEventListener("click", () => {
+    if (!state.token) return;
+    avatarInput.click();
+  });
+
+  avatarInput.addEventListener("change", async () => {
+    const file = avatarInput.files && avatarInput.files[0];
+    avatarInput.value = "";
+    if (!file) return;
+    try {
+      const dataUrl = await resizeAvatarFile(file);
+      const updated = await api("/api/avatar", { method: "POST", body: { image: dataUrl } });
+      applyUserUpdate(updated);
+    } catch (err) {
+      flashMeStatus("Фото не загрузилось");
+    }
+  });
 
   function showTyping(chatId, name) {
     const el = $("#typing");
@@ -445,37 +1348,89 @@
   }
 
   let selectedMembers = new Set();
+  let groupPeople = [];
+
+  function paintGroupCount() {
+    const el = $("#group-count");
+    if (el) el.textContent = selectedMembers.size ? "· выбрано: " + selectedMembers.size : "";
+  }
+
+  // Список участников в окне группы: поиск по имени/логину и отметка галочкой.
+  function renderGroupPeople() {
+    const box = $("#modal-people");
+    if (!box) return;
+    const q = (($("#group-search")?.value) || "").trim().toLowerCase().replace(/ё/g, "е");
+    box.innerHTML = "";
+    const matches = groupPeople.filter((p) => {
+      if (!q) return true;
+      const hay = ((p.display_name || "") + " " + (p.username || "")).toLowerCase().replace(/ё/g, "е");
+      return hay.includes(q);
+    });
+    if (!matches.length) {
+      box.innerHTML = '<div class="empty-state" style="font-size:13px">' +
+        (q ? "Никого не нашли" : "Других пользователей пока нет") + "</div>";
+      return;
+    }
+    for (const p of matches) {
+      const row = document.createElement("label");
+      row.className = "row" + (selectedMembers.has(p.id) ? " selected" : "");
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.className = "pick";
+      cb.value = String(p.id);
+      cb.checked = selectedMembers.has(p.id);
+      const onToggle = () => {
+        if (cb.checked) selectedMembers.add(p.id); else selectedMembers.delete(p.id);
+        row.classList.toggle("selected", cb.checked);
+        paintGroupCount();
+      };
+      cb.addEventListener("change", onToggle);
+      row.addEventListener("click", (e) => {
+        // клик по строке (не по самой галочке) тоже отмечает участника
+        if (e.target === cb) return;
+        e.preventDefault();
+        cb.checked = !cb.checked;
+        onToggle();
+      });
+      row.appendChild(cb);
+      const tmp = document.createElement("div");
+      tmp.innerHTML = avatarTag(p);
+      if (tmp.firstElementChild) row.appendChild(tmp.firstElementChild);
+      const body = document.createElement("div");
+      body.className = "row-body";
+      const top = document.createElement("div");
+      top.className = "row-top";
+      const title = document.createElement("div");
+      title.className = "row-title";
+      title.textContent = p.display_name;
+      top.appendChild(title);
+      const sub = document.createElement("div");
+      sub.className = "row-sub";
+      sub.textContent = "@" + p.username;
+      body.appendChild(top);
+      body.appendChild(sub);
+      row.appendChild(body);
+      box.appendChild(row);
+    }
+  }
 
   $("#btn-new-group").addEventListener("click", async () => {
     selectedMembers = new Set();
+    groupPeople = [];
     $("#group-title").value = "";
+    if ($("#group-search")) $("#group-search").value = "";
     $("#modal-error").textContent = "";
+    paintGroupCount();
     $("#modal").classList.remove("hidden");
-    const people = await api("/api/users?q=");
     const box = $("#modal-people");
-    box.innerHTML = "";
-    if (!people.length) {
-      box.innerHTML = '<div class="empty-state" style="font-size:13px">' +
-        "Других пользователей пока нет</div>";
-      return;
-    }
-    for (const p of people) {
-      const row = document.createElement("label");
-      row.className = "row";
-      row.innerHTML = `
-        <input type="checkbox" value="${p.id}">
-        <div class="avatar" style="background:${p.avatar_color}">${esc(initials(p.display_name))}</div>
-        <div class="row-body">
-          <div class="row-top"><div class="row-title">${esc(p.display_name)}</div></div>
-          <div class="row-sub">@${esc(p.username)}</div>
-        </div>`;
-      row.querySelector("input").addEventListener("change", (e) => {
-        if (e.target.checked) selectedMembers.add(p.id);
-        else selectedMembers.delete(p.id);
-      });
-      box.appendChild(row);
-    }
+    box.innerHTML = '<div class="empty-state" style="font-size:13px">Загружаем…</div>';
+    try {
+      groupPeople = await api("/api/users?q=");
+    } catch (_) { groupPeople = []; }
+    if (!$("#modal").classList.contains("hidden")) renderGroupPeople();
   });
+
+  $("#group-search")?.addEventListener("input", renderGroupPeople);
 
   $("#modal-cancel").addEventListener("click", () => $("#modal").classList.add("hidden"));
   $("#modal").addEventListener("click", (e) => {
@@ -498,6 +1453,82 @@
       openChat(chat.id);
     } catch (ex) {
       err.textContent = ex.message;
+    }
+  });
+
+  /* ---- пересылка сообщений: фото, файлы, текст ---- */
+
+  let forwardMessage = null;
+
+  async function openForward(m) {
+    if (!m) return;
+    forwardMessage = m;
+    $("#forward-error").textContent = "";
+    $("#forward-modal").classList.remove("hidden");
+    const list = $("#forward-list");
+    list.innerHTML = '<div class="empty-state" style="font-size:13px">Загружаем…</div>';
+    let chats = state.chats;
+    try {
+      chats = await api("/api/chats");
+      state.chats = chats;
+      cacheSet(K.chats, chats);
+      renderChatList();
+    } catch (_) {}
+    if (!forwardMessage) return;
+    const sorted = [...chats].sort((a, b) => {
+      const ta = a.last_message ? a.last_message.created_at : a.created_at;
+      const tb = b.last_message ? b.last_message.created_at : b.created_at;
+      return tb - ta;
+    });
+    list.innerHTML = "";
+    if (!sorted.length) {
+      list.innerHTML = '<div class="empty-state" style="font-size:13px">' +
+        "Чатов пока нет. Найди собеседника через поиск ↑</div>";
+      return;
+    }
+    for (const chat of sorted) {
+      const row = document.createElement("div");
+      row.className = "row";
+      const title = chat.type === "direct"
+        ? (otherMember(chat)?.display_name || "Чат")
+        : chat.title;
+      const other = chat.type === "direct" ? otherMember(chat) : null;
+      const avHtml = avatarTag(other, title, other ? other.avatar_color : "#5e8bb5");
+      row.innerHTML = `
+        <div class="avatar-wrap">${avHtml}</div>
+        <div class="row-body">
+          <div class="row-top"><div class="row-title">${esc(title)}</div></div>
+          <div class="row-sub">${chat.type === "group" ? "группа" : "личный чат"}</div>
+        </div>`;
+      row.addEventListener("click", async () => {
+        try {
+          const sent = await api(`/api/chats/${chat.id}/forward`, {
+            method: "POST", body: { message_id: forwardMessage.id },
+          });
+          $("#forward-modal").classList.add("hidden");
+          forwardMessage = null;
+          const target = state.chats.find((c) => c.id === chat.id);
+          if (target && sent && sent.id) target.last_message = sent;
+          if (state.activeId === chat.id) appendMessage(sent);
+          renderChatList();
+          cacheSet(K.chats, state.chats);
+          toast("Переслано в «" + title + "»");
+        } catch (ex) {
+          $("#forward-error").textContent = ex.message || "Не удалось переслать";
+        }
+      });
+      list.appendChild(row);
+    }
+  }
+
+  $("#forward-cancel")?.addEventListener("click", () => {
+    $("#forward-modal").classList.add("hidden");
+    forwardMessage = null;
+  });
+  $("#forward-modal")?.addEventListener("click", (e) => {
+    if (e.target.id === "forward-modal") {
+      $("#forward-modal").classList.add("hidden");
+      forwardMessage = null;
     }
   });
 
@@ -559,6 +1590,96 @@
   // уведомление, пока приложение свёрнуто. В браузере работает Web Push.
   const androidApp = window.SyndicateAndroid || null;
 
+  // В WebView нет браузерного Notification API — там про систему знает только Android.
+  // Что он отвечает: "on" — уведомления разрешены, "off" — разрешения ещё нет,
+  // "denied"/"channel" — выключены в настройках телефона (приложение или канал),
+  // null — APK постарше, который про это ничего не знает.
+  function androidSystemState() {
+    if (!androidApp) return null;
+    try {
+      if (typeof androidApp.notificationState === "function") {
+        return String(androidApp.notificationState());
+      }
+      // Старый APK умеет только «да/нет». «Нет» — это НЕ «можно включить», а
+      // «телефон сейчас не показывает уведомления» (запрещено или выключено в
+      // настройках). Пусть так и показываем, иначе строка врёт «включены»,
+      // пока на сервере висит старый FCM-токен.
+      if (typeof androidApp.notificationsEnabled === "function") {
+        return androidApp.notificationsEnabled() ? "on" : "denied";
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  // Строка внизу списка чатов показывает, ДОЙДУТ ли уведомления на самом деле:
+  //   on     — система разрешает и телефон (или браузер) привязан к серверу;
+  //   off    — можно включить (нажатие на строку);
+  //   denied — выключены в настройках телефона/браузера;
+  //   na     — канал уведомлений на сервере не настроен.
+  let notifyMode = "off";
+  let notifyBusy = false;
+  let notifyFlashTimer = null;
+
+  // Временная надпись в строке уведомлений — что именно произошло после нажатия.
+  // Через несколько секунд строка возвращается к обычному состоянию.
+  function flashNotify(text, kind) {
+    const bar = $("#btn-notify");
+    const label = $("#notify-text");
+    if (!bar || !label) return;
+    clearTimeout(notifyFlashTimer);
+    label.textContent = text;
+    bar.classList.toggle("on", kind === "ok" ? true : kind !== "err" && notifyMode === "on");
+    notifyFlashTimer = setTimeout(() => {
+      notifyFlashTimer = null;
+      refreshNotifyState();
+    }, kind === "wait" ? 5000 : 7000);
+  }
+
+  // Проверочное уведомление: сервер шлёт его на привязанные устройства. Так видно,
+  // что канал действительно работает, а не просто «разрешение есть».
+  async function notifySelfTest() {
+    flashNotify("Отправляем проверочное…", "wait");
+    let res = null;
+    try { res = await api("/api/fcm/test", { method: "POST" }); } catch (_) {}
+    if (res && res.ok) {
+      flashNotify("Проверочное уведомление отправлено", "ok");
+    } else {
+      const why = res && res.reason ? String(res.reason) : "не дошло до телефона";
+      flashNotify("Не доставлено: " + why.slice(0, 60), "err");
+    }
+  }
+
+  async function refreshNotifyState() {
+    if (!androidApp) return;
+    const sys = androidSystemState();
+    // Телефон сам говорит, что уведомления не показываются: запрещено в
+    // настройках / выключен канал / разрешение ещё не спрашивали. Сервер тут
+    // ни при чём — старый FCM-токен на нём не должен превращать это в «включены».
+    if (sys === "denied" || sys === "channel") { paintNotify("denied"); return; }
+    if (sys === "off") { paintNotify("off"); return; }
+    let server = null;
+    try { server = await api("/api/fcm/status"); } catch (_) {}
+    // Сервер не ответил — не пугаем человека, показываем то, что знает система.
+    if (!server) { paintNotify(sys === "on" ? "on" : "off"); return; }
+    if (server.enabled === false) { paintNotify("na"); return; }
+    // «Включены» — только если система разрешает И телефон реально привязан к
+    // серверу (есть FCM-токен): без этого разрешение есть, а уведомления не придут.
+    if (sys === "on") { paintNotify(server.my_devices > 0 ? "on" : "off"); return; }
+    paintNotify("off");
+  }
+
+  // Android зовёт это, когда пользователь ответил на запрос разрешения
+  // или вернулся из настроек уведомлений телефона.
+  window.__syndicateNotifyChanged = function () {
+    if (!androidApp) return;
+    refreshNotifyState().then(() => {
+      // Разрешение есть, а телефон ещё не привязан — просим токен заново.
+      if (notifyMode === "off" && androidSystemState() === "on" && androidApp.requestFcmToken) {
+        try { androidApp.requestFcmToken(); } catch (_) {}
+      }
+    }).catch(() => {});
+  };
+
   function notifyIncoming(title, body) {
     if (!androidApp || !document.hidden) return;
     try {
@@ -582,15 +1703,20 @@
     const bar = $("#btn-notify");
     const text = $("#notify-text");
     if (!bar || !text) return;
+    clearTimeout(notifyFlashTimer);
+    notifyFlashTimer = null;
+    notifyMode = mode;
     bar.classList.toggle("on", mode === "on");
     if (mode === "on") text.textContent = "Уведомления включены";
-    else if (mode === "denied") text.textContent = "Запрещены в настройках браузера";
+    else if (mode === "denied") text.textContent = androidApp
+      ? "Уведомления выключены в настройках телефона"
+      : "Запрещены в настройках браузера";
     else if (mode === "na") text.textContent = "Уведомления недоступны";
     else text.textContent = "Включить уведомления";
   }
 
   async function subscribePush(interactive) {
-    if (!pushReady()) { paintNotify(androidApp ? "on" : "na"); return false; }
+    if (!pushReady()) { paintNotify("na"); return false; }
     if (Notification.permission === "denied") { paintNotify("denied"); return false; }
     if (Notification.permission === "default") {
       if (!interactive) { paintNotify("off"); return false; }
@@ -623,23 +1749,58 @@
 
   /* Android-приложение присылает токен устройства сюда: сохраняем его на
      сервере, чтобы уведомления доходили, когда приложение закрыто. */
+  let fcmPostAt = 0;
   window.__syndicateFcmToken = function (token) {
     if (!token || !state.token) return;
     const value = String(token);
-    if (localStorage.getItem("syndicate_fcm") === value) return;
+    const now = Date.now();
+    // Раньше при совпадении с сохранённым токеном запрос на сервер не уходил вовсе —
+    // и если сервер токен потерял (почистил «мёртвые», переустановили базу), привязка
+    // не восстанавливалась и уведомления молча не приходили. Теперь пересылаем всегда
+    // (не чаще раза в минуту) и пересчитываем состояние строки.
+    if (localStorage.getItem("syndicate_fcm") === value && now - fcmPostAt < 60000) return;
+    fcmPostAt = now;
     api("/api/fcm/register", { method: "POST", body: { token: value, platform: "android" } })
-      .then(() => localStorage.setItem("syndicate_fcm", value))
+      .then(() => { localStorage.setItem("syndicate_fcm", value); return refreshNotifyState(); })
       .catch(() => {});
   };
 
-  function ensurePushSilently() {
-    if (localStorage.getItem("syndicate_push") !== "1") return;
-    if (!pushReady() || Notification.permission !== "granted") return;
-    subscribePush(false).catch(() => {});
-  }
-
-  $("#btn-notify")?.addEventListener("click", () => {
-    subscribePush(true).catch(() => paintNotify("off"));
+  // Нажатие на строку уведомлений всегда что-то делает:
+  //  • система не разрешает/канал выключен — запрос разрешения или экран настроек;
+  //  • разрешение есть, но привязки нет — просим FCM-токен;
+  //  • «включены» — отправляем проверочное уведомление и показываем результат.
+  // Раньше при «включены» нажатие просто ничего не делало.
+  $("#btn-notify")?.addEventListener("click", async () => {
+    if (!androidApp) {
+      subscribePush(true).catch(() => paintNotify("off"));
+      return;
+    }
+    if (notifyBusy) return;
+    notifyBusy = true;
+    try {
+      const sys = androidSystemState();
+      const canAsk = typeof androidApp.requestNotifications === "function";
+      const canToken = typeof androidApp.requestFcmToken === "function";
+      if (!canAsk && !canToken) {
+        // APK старше моста уведомлений: сам он ничего не умеет — честно говорим.
+        flashNotify("Обновите приложение «Синдикат»", "err");
+        return;
+      }
+      if (sys !== "on" && canAsk) {
+        try { androidApp.requestNotifications(); } catch (_) {}
+      }
+      if (canToken) {
+        // Просим токен всегда — даже при «включены»: привязка могла потеряться
+        // на сервере (новая база, вторая установка), и тогда статус сам не изменится.
+        try { androidApp.requestFcmToken(); } catch (_) {}
+      }
+      flashNotify("Проверяем…", "wait");
+      await new Promise((resolve) => setTimeout(resolve, 900));
+      await refreshNotifyState();
+      if (notifyMode === "on") await notifySelfTest();
+    } finally {
+      notifyBusy = false;
+    }
   });
 
   // Нажали на уведомление — открываем нужный чат.
@@ -665,8 +1826,36 @@
   registerServiceWorker();
   setTimeout(showIosHint, 2500);
 
+  /* Если при запуске нет связи (телефон только проснулся, сервер ещё отвечает),
+     вход НЕ сбрасываем: токен остаётся в localStorage, а мы пробуем снова.
+     Разлогинивает только явный 401 от сервера — это делает api(). */
+  let bootRetryTimer = null;
+
+  function bootWithRetry() {
+    clearTimeout(bootRetryTimer);
+    bootRetryTimer = null;
+    boot().then(() => {
+      const err = $("#auth-error");
+      if (err && err.dataset.boot === "1") { err.textContent = ""; delete err.dataset.boot; }
+    }).catch(() => {
+      if (!state.token) return; // 401: api() уже разлогинил
+      const err = $("#auth-error");
+      const appShown = !$("#app").classList.contains("hidden");
+      if (err && !appShown) { // приложение из кеша уже на экране — молча пробуем ещё
+        err.textContent = "Нет связи с сервером. Пробуем снова\u2026";
+        err.dataset.boot = "1";
+      }
+      bootRetryTimer = setTimeout(bootWithRetry, 3000);
+    });
+  }
+
+  window.addEventListener("online", () => {
+    if (state.token) bootWithRetry();
+    resumeSocket();
+  });
+
   if (state.token) {
-    boot().catch(() => logout());
+    bootWithRetry();
   } else {
     switchAuthTab("login");
   }

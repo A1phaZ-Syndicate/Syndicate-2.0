@@ -5,7 +5,7 @@ const path = require('path');
 
 const ROOT = path.join(__dirname, '..');
 const html = fs.readFileSync(path.join(ROOT, 'static/index.html'), 'utf8')
-  .replace('<script src="/static/app.js"></script>', '');
+  .replace(/<script src="\/static\/app\.js[^"]*"><\/script>/, '');
 const appJs = fs.readFileSync(path.join(ROOT, 'static/app.js'), 'utf8');
 
 const dom = new JSDOM(html, { url: 'http://localhost:8000/', runScripts: 'dangerously', pretendToBeVisual: true });

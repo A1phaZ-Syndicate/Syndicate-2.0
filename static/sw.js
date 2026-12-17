@@ -1,12 +1,19 @@
 /* Syndicate — service worker.
-   Держит оболочку приложения в кэше и принимает push-уведомления,
-   когда приложение закрыто. Данные чатов НЕ кэшируем — они всегда
-   с сервера, чтобы переписка не отставала. */
-const CACHE = "syndicate-shell-v2";
+   Держит оболочку приложения в кеше и принимает push-уведомления, когда приложение закрыто.
+   Данные чатов НЕ кешируем — они всегда с сервера (их кеширует сам клиент в localStorage).
+
+   Быстрая загрузка: файлы с номером версии (/static/app.js?v=6.14) не меняются —
+   отдаём их из кеша сразу, без ожидания сети. Страницу показываем из кеша,
+   а свежую версию подтягиваем в фоне (она пригодится при следующем открытии). */
+const CACHE = "syndicate-shell-v12";
+// Фото из переписки: держим последние 10 штук, чтобы чат открывался с теми же
+// картинками сразу, без ожидания сети (и работал в метро/лифте).
+const MEDIA_CACHE = "syndicate-media-v1";
+const MEDIA_LIMIT = 10;
 const SHELL = [
   "/",
-  "/static/style.css",
-  "/static/app.js",
+  "/static/style.css?v=6.14",
+  "/static/app.js?v=6.14",
   "/manifest.webmanifest",
   "/static/icons/icon-192.png",
   "/static/icons/icon-512.png",
@@ -23,7 +30,8 @@ self.addEventListener("install", (event) => {
 self.addEventListener("activate", (event) => {
   event.waitUntil(
     caches.keys()
-      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
+      .then((keys) => Promise.all(
+        keys.filter((k) => k !== CACHE && k !== MEDIA_CACHE).map((k) => caches.delete(k))))
       .then(() => self.clients.claim())
   );
 });
@@ -31,21 +39,89 @@ self.addEventListener("activate", (event) => {
 self.addEventListener("fetch", (event) => {
   const req = event.request;
   if (req.method !== "GET") return;
-
   const url = new URL(req.url);
+  if (url.origin !== self.location.origin) return;
+
+  // Фото из переписки: сначала из кеша (мгновенно), иначе из сети и запомнить.
+  // Кеш — последние MEDIA_LIMIT штук, ключ без токена: /api/media/<id>.
+  if (url.pathname.startsWith("/api/media/")) {
+    const key = url.origin + url.pathname;
+    event.respondWith((async () => {
+      const cache = await caches.open(MEDIA_CACHE);
+      const hit = await cache.match(key);
+      if (hit) {
+        // обновляем «свежесть»: переносим в конец очереди на удаление
+        cache.delete(key).then(() => cache.put(key, hit.clone())).catch(() => undefined);
+        return hit;
+      }
+      let res;
+      try { res = await fetch(req); } catch (_) { return Response.error(); }
+      const type = (res.headers.get("content-type") || "").toLowerCase();
+      if (res.ok && type.startsWith("image/")) {
+        cache.put(key, res.clone()).then(async () => {
+          const keys = await cache.keys();
+          for (let i = 0; i < keys.length - MEDIA_LIMIT; i++) await cache.delete(keys[i]);
+        }).catch(() => undefined);
+      }
+      return res;
+    })());
+    return;
+  }
+
   if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/ws")) return;
 
-  event.respondWith(
-    fetch(req)
-      .then((res) => {
-        if (res && res.ok && url.origin === self.location.origin) {
-          const copy = res.clone();
-          caches.open(CACHE).then((cache) => cache.put(req, copy)).catch(() => undefined);
-        }
+  // Файлы с номером версии не меняются: из кеша — мгновенно, в сеть — только если лёг впервые.
+  if (url.pathname.startsWith("/static/") && url.searchParams.has("v")) {
+    event.respondWith((async () => {
+      const cache = await caches.open(CACHE);
+      const hit = await cache.match(req);
+      if (hit) return hit;
+      const res = await fetch(req);
+      if (res && res.ok) cache.put(req, res.clone()).catch(() => undefined);
+      return res;
+    })());
+    return;
+  }
+
+  // Страница: если сеть отвечает быстро (до 1,2 с) — берём свежую, иначе
+  // показываем из кеша и подтягиваем свежую в фон. Так после обновления не
+  // застревает старая вёрстка, а на медленной сети приложение всё равно
+  // открывается мгновенно.
+  const isNav = req.mode === "navigate";
+  if (isNav) {
+    event.respondWith((async () => {
+      const cache = await caches.open(CACHE);
+      const net = fetch(req).then((res) => {
+        if (res && res.ok) cache.put("/", res.clone()).catch(() => undefined);
         return res;
-      })
-      .catch(() => caches.match(req).then((hit) => hit || caches.match("/")))
-  );
+      });
+      const quick = await Promise.race([
+        net.catch(() => null),
+        new Promise((r) => setTimeout(() => r(null), 1200)),
+      ]);
+      if (quick) return quick;
+      const hit = await cache.match("/");
+      try { event.waitUntil(net.catch(() => undefined)); } catch (_) {}
+      return hit || await net.catch(() => Response.error());
+    })());
+    return;
+  }
+
+  // Остальное: из кеша сразу, свежее — в фон на следующий раз.
+  const key = req;
+  event.respondWith((async () => {
+    const cache = await caches.open(CACHE);
+    const hit = await cache.match(key);
+    const net = fetch(req).then((res) => {
+      if (res && res.ok) cache.put(key, res.clone()).catch(() => undefined);
+      return res;
+    });
+    if (hit) {
+      try { event.waitUntil(net.catch(() => undefined)); } catch (_) {}
+      return hit;
+    }
+    try { return await net; } catch (_) { return Response.error(); }
+  })());
 });
 
 /* ------------------------------------------------------------------ push */
