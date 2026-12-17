@@ -29,6 +29,7 @@ import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.webkit.ValueCallback;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
@@ -63,6 +64,7 @@ public class MainActivity extends Activity {
     private static final String KEY_SERVER = "server";
 
     private static final int PERMISSION_NOTIFICATIONS = 101;
+    private static final int REQUEST_FILE_CHOOSER = 202;
     private static final int GOLD = 0xFFC9A227;
     private static final int INK = 0xFF0A0A0C;
     private static final String KEY_FCM_TOKEN = "fcm_token";
@@ -73,6 +75,7 @@ public class MainActivity extends Activity {
 
     private FrameLayout root;
     private WebView web;
+    private ValueCallback<Uri[]> fileChooserCallback;
     private ProgressBar progress;
     private String server;
 
@@ -487,6 +490,27 @@ public class MainActivity extends Activity {
                 progress.setProgress(percent);
                 progress.setVisibility(percent >= 100 ? View.GONE : View.VISIBLE);
             }
+
+            // Интерфейс открывает выбор файла (фото профиля). Без этого метода
+            // в WebView кнопка «выбрать файл» не делает ничего.
+            @Override
+            public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback,
+                                             FileChooserParams params) {
+                if (fileChooserCallback != null) {
+                    fileChooserCallback.onReceiveValue(null);
+                }
+                fileChooserCallback = callback;
+                try {
+                    Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
+                    intent.addCategory(Intent.CATEGORY_OPENABLE);
+                    intent.setType("image/*");
+                    startActivityForResult(Intent.createChooser(intent, "Выберите фото"), REQUEST_FILE_CHOOSER);
+                    return true;
+                } catch (Exception exc) {
+                    fileChooserCallback = null;
+                    return false;
+                }
+            }
         });
 
         web.setWebViewClient(new WebViewClient() {
@@ -542,6 +566,22 @@ public class MainActivity extends Activity {
             return;
         }
         super.onBackPressed();
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQUEST_FILE_CHOOSER || fileChooserCallback == null) return;
+        Uri[] picked = null;
+        if (resultCode == RESULT_OK && data != null) {
+            if (data.getData() != null) {
+                picked = new Uri[]{data.getData()};
+            } else if (data.getClipData() != null && data.getClipData().getItemCount() > 0) {
+                picked = new Uri[]{data.getClipData().getItemAt(0).getUri()};
+            }
+        }
+        fileChooserCallback.onReceiveValue(picked);
+        fileChooserCallback = null;
     }
 
     @Override
