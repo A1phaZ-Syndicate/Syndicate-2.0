@@ -3,7 +3,7 @@
   "use strict";
 
   const $ = (sel) => document.querySelector(sel);
-  const APP_VERSION = "6.16";
+  const APP_VERSION = "6.17";
   window.__syndicateVersion = APP_VERSION;
 
   // Страница могла прийти из старого кеша (service worker отдаёт её из кеша) и
@@ -995,6 +995,9 @@
     allBtn.textContent = direct ? "🗑 Удалить у меня и у собеседника" : "🗑 Удалить у всех";
     const meBtn = sheet.querySelector('[data-chat-act="delete-me"]');
     if (meBtn) meBtn.textContent = direct ? "👤 Удалить только у меня" : "👤 Удалить только у себя";
+    // «Покинуть группу» — только у групп: в личном чате то же самое делает «Удалить только у меня».
+    const leaveBtn = sheet.querySelector('[data-chat-act="leave"]');
+    if (leaveBtn) leaveBtn.classList.toggle("hidden", direct);
     sheet.classList.remove("hidden");
   }
 
@@ -1012,11 +1015,12 @@
     closeChatActions();
     if (act === "delete-me") deleteChat(chat, "me");
     else if (act === "delete-all") deleteChat(chat, "all");
+    else if (act === "leave") openLeaveChat(chat);
   });
 
-  // Выйти из чата — назад к списку чатов (как кнопка «Назад»). true — чат был открыт и закрыт.
-  // Зовётся кнопкой «✕ Выйти» в шапке чата, стрелкой ‹ на телефоне и системной кнопкой
-  // «Назад» Android (window.syndicateBack, см. конец файла).
+  // Вернуться из чата к списку чатов (как кнопка «Назад»). true — чат был открыт и закрыт.
+  // Зовётся стрелкой ‹, системной кнопкой «Назад» Android (window.syndicateBack) и после
+  // удаления/выхода из открытого чата. Кнопка «Покинуть» в шапке чата делает больше — leaveChat.
   function closeChat() {
     if (!state.activeId) return false;
     saveScroll(); // запомнить, где читали, — при следующем открытии вернёмся туда же
@@ -1060,6 +1064,54 @@
       toast(err.message || "Не удалось удалить чат");
     }
   }
+
+  /* ---- покинуть чат: группа — выйти из участников, личный — убрать у себя ---- */
+
+  let leaveChatTarget = null;
+
+  function openLeaveChat(chat) {
+    const sheet = $("#leave-chat");
+    if (!sheet || !chat) return;
+    leaveChatTarget = chat;
+    const group = chat.type === "group";
+    const name = group ? (chat.title || "Группа") : (otherMember(chat)?.display_name || "Чат");
+    const title = $("#leave-chat-title");
+    if (title) title.textContent = group ? `Покинуть группу «${name}»?` : `Покинуть чат с «${name}»?`;
+    const sub = $("#leave-chat-sub");
+    if (sub) sub.textContent = group
+      ? "Ты выйдешь из участников группы и перестанешь получать её сообщения. Вернуться можно, только если тебя снова добавят в группу."
+      : "Личный чат исчезнет у тебя. Переписка у собеседника останется; если он напишет снова — чат вернётся.";
+    sheet.classList.remove("hidden");
+  }
+
+  function closeLeaveChat() {
+    $("#leave-chat")?.classList.add("hidden");
+    leaveChatTarget = null;
+  }
+
+  async function leaveChat(chat) {
+    try {
+      await api(`/api/chats/${chat.id}/leave`, { method: "POST" });
+      state.chats = state.chats.filter((c) => c.id !== chat.id);
+      cacheSet(K.chats, state.chats);
+      try { localStorage.removeItem(K.msgs(chat.id)); localStorage.removeItem(K.pos(chat.id)); } catch (_) {}
+      if (state.activeId === chat.id) showEmptyPane();
+      renderChatList();
+      toast(chat.type === "group" ? "Группа покинута" : "Чат удалён у тебя");
+    } catch (err) {
+      toast(err.message || "Не удалось покинуть чат");
+    }
+  }
+
+  $("#leave-chat")?.addEventListener("click", (e) => {
+    if (e.target.id === "leave-chat") { closeLeaveChat(); return; }
+    if (e.target.closest("#leave-chat-cancel")) { closeLeaveChat(); return; }
+    if (e.target.closest("#leave-chat-confirm")) {
+      const chat = leaveChatTarget;
+      closeLeaveChat();
+      if (chat) leaveChat(chat);
+    }
+  });
 
   let lightboxMedia = null;
   let lightboxMessage = null;
@@ -1287,7 +1339,11 @@
   });
 
   $("#btn-back").addEventListener("click", closeChat);
-  $("#btn-leave-chat")?.addEventListener("click", closeChat);
+  // «Покинуть» в шапке чата — выйти из группы (или убрать личный чат у себя) с подтверждением.
+  $("#btn-leave-chat")?.addEventListener("click", () => {
+    const chat = state.chats.find((c) => c.id === state.activeId);
+    if (chat) openLeaveChat(chat);
+  });
 
   async function markRead(chatId, lastId) {
     if (!lastId) return;
@@ -2059,6 +2115,7 @@
     if (shown("#lightbox")) { closeLightbox(); return true; }
     if (shown("#msg-actions")) { closeMessageActions(); return true; }
     if (shown("#msg-delete")) { closeDeleteMessage(); return true; }
+    if (shown("#leave-chat")) { closeLeaveChat(); return true; }
     if (shown("#chat-actions")) { closeChatActions(); return true; }
     if (shown("#forward-modal")) { $("#forward-modal").classList.add("hidden"); return true; }
     if (shown("#modal")) { $("#modal").classList.add("hidden"); return true; }

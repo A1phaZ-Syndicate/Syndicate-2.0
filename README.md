@@ -33,7 +33,7 @@ messenger/
 │   └── icons/             # 192/512/180/32 + maskable
 ├── tests/
 │   ├── test_ws.py         # реалтайм, индикатор набора, отказ по токену
-│   └── test_dom.js        # 28 проверок интерфейса на jsdom
+│   └── test_dom.js        # 31 проверка интерфейса на jsdom
 ├── amvera.yaml            # конфигурация Amvera (порт 8000, диск /data)
 ├── render.yaml            # конфигурация Render
 ├── Dockerfile
@@ -130,7 +130,8 @@ docker compose up -d --build
 ```bash
 python3 server.py &          # нужен запущенный сервер + пользователи vova/masha
 python3 tests/test_ws.py     # реалтайм, «печатает», отказ по плохому токену
-node tests/test_dom.js       # 28 проверок интерфейса (нужен jsdom)
+node tests/test_dom.js       # 31 проверка интерфейса (нужен jsdom)
+python3 tests/test_leave.py  # «покинуть чат»: группа, личный чат, последний участник
 ```
 
 ## Обслуживание

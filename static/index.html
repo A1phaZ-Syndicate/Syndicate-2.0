@@ -12,7 +12,7 @@
 <meta name="apple-mobile-web-app-title" content="Синдикат">
 <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
 <link rel="icon" href="/static/icons/icon-32.png">
-<link rel="stylesheet" href="/static/style.css?v=6.16">
+<link rel="stylesheet" href="/static/style.css?v=6.17">
 </head>
 <body>
 
@@ -80,8 +80,8 @@
           <div id="chat-title" class="chat-title">…</div>
           <div id="chat-subtitle" class="chat-subtitle"></div>
         </div>
-        <!-- Выйти из чата — назад к списку чатов. На Android то же делает системная кнопка «Назад». -->
-        <button type="button" id="btn-leave-chat" class="chat-leave" title="Выйти из чата" aria-label="Выйти из чата">✕ Выйти</button>
+        <!-- Покинуть чат: выйти из группы (или убрать личный чат у себя) — с подтверждением. -->
+        <button type="button" id="btn-leave-chat" class="chat-leave" title="Покинуть чат" aria-label="Покинуть чат">Покинуть</button>
       </header>
 
       <div id="messages" class="messages"></div>
@@ -168,9 +168,20 @@
   <div class="sheet-card">
     <div id="chat-actions-title" class="sheet-title">Удалить чат?</div>
     <div class="sheet-sub">У себя — чат исчезнет только у тебя, переписка у собеседника останется.</div>
+    <button type="button" class="sheet-item" data-chat-act="leave">🚪 Покинуть группу</button>
     <button type="button" class="sheet-item sheet-danger" data-chat-act="delete-all">🗑 Удалить у обоих</button>
     <button type="button" class="sheet-item" data-chat-act="delete-me">👤 Удалить только у себя</button>
     <button type="button" class="sheet-item sheet-cancel" data-chat-act="cancel">Отмена</button>
+  </div>
+</div>
+
+<!-- «Покинуть чат»: подтверждение. Группа — выйти из участников; личный — убрать у себя. -->
+<div id="leave-chat" class="sheet hidden">
+  <div class="sheet-card">
+    <div id="leave-chat-title" class="sheet-title">Покинуть чат?</div>
+    <div id="leave-chat-sub" class="sheet-sub"></div>
+    <button type="button" class="sheet-item sheet-danger" id="leave-chat-confirm">🚪 Покинуть чат</button>
+    <button type="button" class="sheet-item sheet-cancel" id="leave-chat-cancel">Отмена</button>
   </div>
 </div>
 
@@ -185,6 +196,6 @@
   <button id="install-close" class="install-close" title="Скрыть">✕</button>
 </div>
 
-<script src="/static/app.js?v=6.16"></script>
+<script src="/static/app.js?v=6.17"></script>
 </body>
 </html>

@@ -36,6 +36,7 @@ window.fetch = (url, opts = {}) => {
     const text = JSON.parse(opts.body).text;
     return Promise.resolve(ok({ id: 3, chat_id: 1, user_id: 1, text, created_at: 1765100000, author_name: 'Алиса', author_color: '#e17076' }));
   }
+  if (u.endsWith('/leave')) return Promise.resolve(ok({ ok: true }));
   if (u.includes('/read')) return Promise.resolve(ok({ ok: true }));
   if (u.includes('/api/users')) return Promise.resolve(ok([bob]));
   return Promise.resolve(ok({}));
@@ -97,18 +98,25 @@ const click = (el) => el.dispatchEvent(new window.MouseEvent('click', { bubbles:
   await wait(60);
   res.push(['статус стал "был(а)"', doc.querySelector('#chat-subtitle').textContent.startsWith('был')]);
 
-  // Выйти из чата и системная кнопка «Назад» Android (window.syndicateBack).
-  res.push(['кнопка «Выйти из чата» есть в шапке чата', !!doc.querySelector('#btn-leave-chat')]);
+  // «Покинуть чат» и системная кнопка «Назад» Android (window.syndicateBack).
+  res.push(['кнопка «Покинуть» есть в шапке чата', !!doc.querySelector('#btn-leave-chat') && doc.querySelector('#btn-leave-chat').textContent.includes('Покинуть')]);
   doc.querySelector('#msg-actions').classList.remove('hidden');
   res.push(['«Назад» сначала закрывает верхнее окно (меню сообщения)', window.syndicateBack() === true && doc.querySelector('#msg-actions').classList.contains('hidden') && doc.querySelector('#chat-pane').classList.contains('open')]);
+  click(doc.querySelector('#btn-leave-chat'));
+  await wait(40);
+  res.push(['«Покинуть» спрашивает подтверждение, чат ещё открыт', !doc.querySelector('#leave-chat').classList.contains('hidden') && doc.querySelector('#chat-pane').classList.contains('open')]);
+  res.push(['«Назад» закрывает окно «Покинуть», чат остаётся', window.syndicateBack() === true && doc.querySelector('#leave-chat').classList.contains('hidden') && doc.querySelector('#chat-pane').classList.contains('open')]);
   res.push(['«Назад» в открытом чате ведёт к списку чатов', window.syndicateBack() === true && !doc.querySelector('#chat-pane').classList.contains('open') && doc.querySelector('#chat-pane').classList.contains('empty')]);
   res.push(['«Назад» в списке чатов не перехватывается — приложение свернётся', window.syndicateBack() === false]);
   click(doc.querySelector('#chat-list .row'));
   await wait(130);
   res.push(['чат снова открыт', doc.querySelector('#chat-pane').classList.contains('open')]);
   click(doc.querySelector('#btn-leave-chat'));
-  await wait(60);
-  res.push(['кнопка «✕ Выйти» закрывает чат', doc.querySelector('#chat-pane').classList.contains('empty') && !doc.querySelector('#chat-pane').classList.contains('open')]);
+  await wait(40);
+  click(doc.querySelector('#leave-chat-confirm'));
+  await wait(90);
+  res.push(['после подтверждения — запрос «покинуть» на сервер', calls.some((c) => c[1] === 'POST' && c[0].endsWith('/api/chats/1/leave'))]);
+  res.push(['чат исчез из списка, панель пустая', doc.querySelectorAll('#chat-list .row').length === 0 && doc.querySelector('#chat-pane').classList.contains('empty')]);
 
   const ev = new window.Event('beforeinstallprompt');
   ev.preventDefault = () => {};

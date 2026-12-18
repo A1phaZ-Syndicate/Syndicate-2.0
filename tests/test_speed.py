@@ -50,7 +50,7 @@ def main() -> int:
     res.append(("непрочитанных нет там, где не писали", all(ch["unread"] == 0 for ch in chats if ch["id"] != ids[0])))
 
     # статика: с ?v= кешируется навсегда, без ?v= — всегда сверяется
-    r1 = c.get("/static/app.js?v=6.16")
+    r1 = c.get("/static/app.js?v=6.17")
     r2 = c.get("/static/app.js")
     res.append(("статика с ?v= кешируется навсегда", "immutable" in r1.headers.get("cache-control", "")))
     res.append(("статика без версии — no-cache", r2.headers.get("cache-control") == "no-cache"))
@@ -77,7 +77,7 @@ def main() -> int:
     res.append(("кеш фото не стирается при обновлении оболочки", "k !== MEDIA_CACHE" in sw))
     idx = open(os.path.join(ROOT, "static", "index.html"), encoding="utf-8").read()
     appv = open(os.path.join(ROOT, "static", "app.js"), encoding="utf-8").read()
-    ver = "6.16"
+    ver = "6.17"
     res.append(("номер версии один на index.html, sw.js и app.js",
                 f"style.css?v={ver}" in idx and f"app.js?v={ver}" in idx
                 and f"style.css?v={ver}" in sw and f'APP_VERSION = "{ver}"' in appv))

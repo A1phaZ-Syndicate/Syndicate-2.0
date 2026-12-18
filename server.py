@@ -1824,6 +1824,70 @@ async def delete_chat(chat_id: int, scope: str = "me", user=Depends(current_user
     return {"ok": True, "chat_id": chat_id, "scope": scope}
 
 
+@app.post("/api/chats/{chat_id}/leave")
+async def leave_chat(chat_id: int, user=Depends(current_user)):
+    """Покинуть чат.
+
+    Группа — выйти из участников: чат пропадает у меня, остальные остаются в нём и получают
+    обновлённый состав (chat_upsert). Если ушёл последний участник, группа удаляется целиком
+    вместе с перепиской и вложениями.
+    Личный чат — то же, что «удалить у себя»: чат скрывается, переписка у собеседника остаётся,
+    и чат вернётся, если собеседник напишет снова.
+    """
+    me_id = user["id"]
+    now = int(time.time())
+    media_ids: List[str] = []
+    packets: List[tuple] = []
+    with closing(db()) as conn, conn:
+        member = conn.execute(
+            "SELECT 1 FROM chat_members WHERE chat_id = ? AND user_id = ?",
+            (chat_id, me_id)).fetchone()
+        if not member:
+            raise HTTPException(403, "Нет доступа к этому чату")
+        chat = conn.execute("SELECT * FROM chats WHERE id = ?", (chat_id,)).fetchone()
+        if chat is None:
+            raise HTTPException(404, "Чат не найден")
+        if chat["type"] == "direct":
+            last_id = conn.execute("SELECT COALESCE(MAX(id), 0) AS m FROM messages WHERE chat_id = ?",
+                                   (chat_id,)).fetchone()["m"]
+            conn.execute(
+                "INSERT OR REPLACE INTO chat_hidden (chat_id, user_id, hidden_up_to, hidden_at) "
+                "VALUES (?,?,?,?)", (chat_id, me_id, last_id, now))
+            conn.execute(
+                "UPDATE chat_members SET last_read_id = MAX(last_read_id, ?) "
+                "WHERE chat_id = ? AND user_id = ?", (last_id, chat_id, me_id))
+            members = []
+        else:
+            conn.execute("DELETE FROM chat_members WHERE chat_id = ? AND user_id = ?",
+                         (chat_id, me_id))
+            conn.execute("DELETE FROM chat_hidden WHERE chat_id = ? AND user_id = ?",
+                         (chat_id, me_id))
+            conn.execute(
+                "DELETE FROM message_hidden WHERE user_id = ? AND message_id IN "
+                "(SELECT id FROM messages WHERE chat_id = ?)", (me_id, chat_id))
+            members = chat_member_ids(conn, chat_id)
+            if members:
+                packets = [(uid, chat_payload(conn, chat_id, uid)) for uid in members]
+            else:
+                # Ушёл последний участник — группы больше нет: стираем переписку и вложения.
+                media_ids = [r["id"] for r in conn.execute(
+                    "SELECT id FROM media WHERE chat_id = ?", (chat_id,)).fetchall()]
+                conn.execute("DELETE FROM message_hidden WHERE message_id IN "
+                             "(SELECT id FROM messages WHERE chat_id = ?)", (chat_id,))
+                conn.execute("DELETE FROM messages WHERE chat_id = ?", (chat_id,))
+                conn.execute("DELETE FROM media WHERE chat_id = ?", (chat_id,))
+                conn.execute("DELETE FROM chat_hidden WHERE chat_id = ?", (chat_id,))
+                conn.execute("DELETE FROM chats WHERE id = ?", (chat_id,))
+    for mid in media_ids:
+        _remove_media_file(mid)
+    for uid, single in packets:
+        if single:
+            await hub.send(uid, {"type": "chat_upsert", "chat": single})
+    await hub.send(me_id, {"type": "chat_deleted", "chat_id": chat_id, "scope": "me"})
+    return {"ok": True, "chat_id": chat_id, "type": chat["type"],
+            "members_left": len(members), "gone": not members}
+
+
 
 # ---------------------------------------------------------------- push: api
 
