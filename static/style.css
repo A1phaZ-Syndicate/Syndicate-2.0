@@ -233,6 +233,17 @@ input { font: inherit; }
   color: var(--muted);
   transition: color .15s, border-color .15s, background .15s;
 }
+.side-actions button svg {
+  display: block;
+  width: 19px;
+  height: 19px;
+  margin: auto;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
 .side-actions button:hover {
   background: var(--gold-soft);
   border-color: var(--gold-line);
@@ -908,3 +919,24 @@ input { font: inherit; }
   .row { padding: 11px 12px; }
   .auth-card { padding: 26px 20px 20px; }
 }
+
+/* Версия 6.21: действия, реакции, закреп и поиск */
+.chat-tools { display:flex; gap:4px; align-items:center; }
+.chat-tool { flex:0 0 auto; width:32px; height:32px; border:1px solid var(--line); border-radius:3px; color:var(--muted); font-size:21px; line-height:1; }
+.chat-tool:hover { color:var(--gold-2); border-color:var(--gold-line); background:var(--gold-soft); }
+.pinned-bar { display:block; width:100%; padding:8px 16px; text-align:left; color:var(--gold-2); background:rgba(201,162,39,.08); border-bottom:1px solid var(--gold-line); font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.pinned-bar.hidden { display:none; }
+.reaction-picker { display:flex; justify-content:space-between; gap:5px; padding:5px 4px 9px; }
+.reaction-picker button { font-size:21px; border-radius:8px; padding:4px; }
+.reaction-picker button:hover { background:var(--gold-soft); }
+.reaction-list { display:flex; flex-wrap:wrap; gap:5px; margin-top:5px; clear:both; }
+.reaction-pill { padding:2px 7px; border:1px solid var(--line); border-radius:12px; color:var(--text); background:#101014; font-size:12px; cursor:pointer; }
+.reaction-pill.mine { border-color:var(--gold-line); background:var(--gold-soft); }
+.edited-mark { font-size:9px; color:var(--muted); margin-left:4px; }
+.search-card { max-height: min(80dvh,680px); }
+.search-results { max-height:48vh; }
+.search-result { display:block; width:100%; text-align:left; padding:9px 10px; border-bottom:1px solid var(--line); color:var(--text); }
+.search-result:hover { background:var(--gold-soft); }
+.search-result small { display:block; color:var(--muted); margin-bottom:3px; }
+.msg.search-hit .bubble { outline:2px solid var(--gold); animation:flash-msg 1.5s ease; }
+@media (max-width:760px) { .chat-tools { gap:2px; } .chat-tool { width:29px; height:29px; } .chat-leave { padding:6px 7px; font-size:9px; } }

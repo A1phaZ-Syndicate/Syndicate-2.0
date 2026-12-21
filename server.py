@@ -32,6 +32,9 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from backup_tools import create_backup  # noqa: E402
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.environ.get("DB_PATH", os.path.join(BASE_DIR, "messenger.db"))
 STATIC_DIR = os.path.join(BASE_DIR, "static")
@@ -197,6 +200,20 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS idx_messages_chat ON messages(chat_id, id);
 CREATE INDEX IF NOT EXISTS idx_members_user ON chat_members(user_id);
+CREATE TABLE IF NOT EXISTS message_reactions (
+    message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    emoji TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (message_id, user_id, emoji)
+);
+CREATE INDEX IF NOT EXISTS idx_reactions_message ON message_reactions(message_id);
+CREATE TABLE IF NOT EXISTS pinned_messages (
+    chat_id INTEGER PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE,
+    message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    pinned_by INTEGER NOT NULL REFERENCES users(id),
+    pinned_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -291,6 +308,8 @@ def init_db() -> None:
             conn.execute("ALTER TABLE messages ADD COLUMN media_id TEXT")
         if "forward_from" not in mcols:
             conn.execute("ALTER TABLE messages ADD COLUMN forward_from TEXT")
+        if "edited_at" not in mcols:
+            conn.execute("ALTER TABLE messages ADD COLUMN edited_at INTEGER")
         # имя файла (у старых фото его нет — фото называем сами при сохранении)
         dcols = {r["name"] for r in conn.execute("PRAGMA table_info(media)").fetchall()}
         if "name" not in dcols:
@@ -791,6 +810,22 @@ class MemberIn(BaseModel):
     user_id: int
 
 
+class EditMessageIn(BaseModel):
+    text: str = Field(min_length=1, max_length=4000)
+
+
+class ReactionIn(BaseModel):
+    emoji: str = Field(min_length=1, max_length=8)
+
+
+class GroupTitleIn(BaseModel):
+    title: str = Field(min_length=1, max_length=64)
+
+
+class MemberRoleIn(BaseModel):
+    role: str = Field(pattern="^(admin|member)$")
+
+
 class PushSubIn(BaseModel):
     subscription: dict = Field(default_factory=dict)
 
@@ -949,7 +984,22 @@ def message_public(row: sqlite3.Row, reply: Optional[dict] = None,
         "reply_to": reply,
         "media": media,
         "forward_from": row["forward_from"] if "forward_from" in row.keys() else None,
+        "edited_at": row["edited_at"] if "edited_at" in row.keys() else None,
     }
+
+
+def _decorate_message(conn: sqlite3.Connection, payload: dict) -> dict:
+    rows = conn.execute(
+        "SELECT emoji, COUNT(*) AS count, GROUP_CONCAT(user_id) AS users "
+        "FROM message_reactions WHERE message_id = ? GROUP BY emoji ORDER BY emoji",
+        (payload["id"],)).fetchall()
+    payload["reactions"] = [{"emoji": r["emoji"], "count": r["count"],
+                             "users": [int(x) for x in (r["users"] or "").split(",") if x]}
+                            for r in rows]
+    pin = conn.execute("SELECT chat_id FROM pinned_messages WHERE message_id = ?",
+                       (payload["id"],)).fetchone()
+    payload["pinned"] = bool(pin)
+    return payload
 
 
 def public_messages(conn: sqlite3.Connection, rows) -> List[dict]:
@@ -968,8 +1018,25 @@ def public_messages(conn: sqlite3.Connection, rows) -> List[dict]:
         for mm in conn.execute(f"SELECT * FROM media WHERE id IN ({marks})",
                                tuple(media_ids)).fetchall():
             medias[mm["id"]] = _media_row_public(mm)
-    return [message_public(r, replies.get(r["reply_to"]), medias.get(r["media_id"]))
-            for r in rows]
+    payloads = [message_public(r, replies.get(r["reply_to"]), medias.get(r["media_id"]))
+                for r in rows]
+    if not payloads:
+        return payloads
+    marks = ",".join("?" for _ in payloads)
+    ids = [m["id"] for m in payloads]
+    reactions: dict = {}
+    for rr in conn.execute(
+            "SELECT message_id, emoji, COUNT(*) AS count, GROUP_CONCAT(user_id) AS users "
+            f"FROM message_reactions WHERE message_id IN ({marks}) GROUP BY message_id, emoji", ids).fetchall():
+        reactions.setdefault(rr["message_id"], []).append({
+            "emoji": rr["emoji"], "count": rr["count"],
+            "users": [int(x) for x in (rr["users"] or "").split(",") if x]})
+    pinned = {r["message_id"] for r in conn.execute(
+        f"SELECT message_id FROM pinned_messages WHERE message_id IN ({marks})", ids).fetchall()}
+    for payload in payloads:
+        payload["reactions"] = reactions.get(payload["id"], [])
+        payload["pinned"] = payload["id"] in pinned
+    return payloads
 
 
 def chat_member_ids(conn: sqlite3.Connection, chat_id: int) -> List[int]:
@@ -983,7 +1050,7 @@ def chat_payload(conn: sqlite3.Connection, chat_id: int, me_id: int) -> Optional
     if chat is None:
         return None
     members = conn.execute(
-        "SELECT u.* FROM chat_members m JOIN users u ON u.id = m.user_id "
+        "SELECT u.*, m.role AS member_role FROM chat_members m JOIN users u ON u.id = m.user_id "
         "WHERE m.chat_id = ? ORDER BY u.display_name", (chat_id,)).fetchall()
     if me_id not in [m["id"] for m in members]:
         return None
@@ -1013,9 +1080,12 @@ def chat_payload(conn: sqlite3.Connection, chat_id: int, me_id: int) -> Optional
         "type": chat["type"],
         "title": title,
         "created_by": chat["created_by"],
-        "members": [user_public(m) for m in members],
-        "last_message": message_public(last, reply_public(conn, last["reply_to"]),
-                                       media_public(conn, last["media_id"])) if last else None,
+        "members": [dict(user_public(m), role=m["member_role"]) for m in members],
+        "my_role": next((m["member_role"] for m in members if m["id"] == me_id), "member"),
+        "pinned_message_id": (lambda r: r["message_id"] if r else None)(
+            conn.execute("SELECT message_id FROM pinned_messages WHERE chat_id = ?", (chat_id,)).fetchone()),
+        "last_message": _decorate_message(conn, message_public(
+            last, reply_public(conn, last["reply_to"]), media_public(conn, last["media_id"]))) if last else None,
         "unread": unread,
         "last_read_id": last_read,
         "created_at": chat["created_at"],
@@ -1049,6 +1119,51 @@ app.add_middleware(GZipMiddleware, minimum_size=500)
 init_db()
 init_push()
 init_fcm()
+
+_BACKUP_LOCK = threading.Lock()
+_BACKUP_THREAD: Optional[threading.Thread] = None
+
+
+def _backup_directory() -> str:
+    return os.environ.get("BACKUP_DIR", os.path.join(os.path.dirname(os.path.abspath(DB_PATH)), "backups"))
+
+
+def _backup_once_if_due() -> None:
+    if os.environ.get("BACKUP_ENABLED", "1").strip().lower() in {"0", "false", "no", "off"}:
+        return
+    if not _BACKUP_LOCK.acquire(blocking=False):
+        return
+    try:
+        folder = _backup_directory()
+        os.makedirs(folder, exist_ok=True)
+        newest = max((os.path.getmtime(os.path.join(folder, name))
+                      for name in os.listdir(folder)
+                      if name.startswith("messenger-") and name.endswith(".zip")), default=0)
+        if time.time() - newest < 24 * 60 * 60:
+            return
+        path = create_backup(
+            DB_PATH, folder, AVATAR_DIR, MEDIA_DIR,
+            os.path.join(os.path.dirname(os.path.abspath(DB_PATH)), ".secret"), retain=14)
+        print(f"[backup] проверенная копия создана: {path} ({os.path.getsize(path)} bytes)", flush=True)
+    except Exception as exc:
+        print(f"[backup] ОШИБКА: автоматическая копия не создана: {exc}", flush=True)
+    finally:
+        _BACKUP_LOCK.release()
+
+
+def _backup_scheduler() -> None:
+    while True:
+        _backup_once_if_due()
+        time.sleep(6 * 60 * 60)
+
+
+@app.on_event("startup")
+def start_backup_scheduler() -> None:
+    global _BACKUP_THREAD
+    if _BACKUP_THREAD is None or not _BACKUP_THREAD.is_alive():
+        _BACKUP_THREAD = threading.Thread(target=_backup_scheduler,
+                                          name="syndicate-backups", daemon=True)
+        _BACKUP_THREAD.start()
 
 
 @app.get("/")
@@ -1307,7 +1422,9 @@ def list_chats(user=Depends(current_user)):
     me_id = user["id"]
     with closing(db()) as conn:
         rows = conn.execute(
-            "SELECT c.*, m.last_read_id AS my_last_read FROM chat_members m "
+            "SELECT c.*, m.last_read_id AS my_last_read, m.role AS my_role, "
+            "(SELECT pm.message_id FROM pinned_messages pm WHERE pm.chat_id=c.id) AS pinned_message_id "
+            "FROM chat_members m "
             "JOIN chats c ON c.id = m.chat_id WHERE m.user_id = ?", (me_id,)).fetchall()
         if not rows:
             return []
@@ -1316,7 +1433,7 @@ def list_chats(user=Depends(current_user)):
 
         members: dict = {}
         for r in conn.execute(
-                "SELECT cm.chat_id AS chat_id, u.* FROM chat_members cm "
+                "SELECT cm.chat_id AS chat_id, cm.role AS member_role, u.* FROM chat_members cm "
                 "JOIN users u ON u.id = cm.user_id "
                 f"WHERE cm.chat_id IN ({marks}) ORDER BY u.display_name", ids).fetchall():
             members.setdefault(r["chat_id"], []).append(r)
@@ -1363,7 +1480,9 @@ def list_chats(user=Depends(current_user)):
                 "type": row["type"],
                 "title": title,
                 "created_by": row["created_by"],
-                "members": [user_public(m, photos) for m in mem],
+                "members": [dict(user_public(m, photos), role=m["member_role"]) for m in mem],
+                "my_role": next((m["member_role"] for m in mem if m["id"] == me_id), "member"),
+                "pinned_message_id": row["pinned_message_id"] if "pinned_message_id" in row.keys() else None,
                 "last_message": last_by_chat.get(cid),
                 "unread": unread.get(cid, 0),
                 "last_read_id": row["my_last_read"] or 0,
@@ -1446,8 +1565,8 @@ async def create_group(data: GroupIn, user=Depends(current_user)):
 
 
 @app.get("/api/chats/{chat_id}/messages")
-def get_messages(chat_id: int, before: Optional[int] = None, limit: int = 60,
-                 user=Depends(current_user)):
+def get_messages(chat_id: int, before: Optional[int] = None, around_id: Optional[int] = None,
+                 limit: int = 60, user=Depends(current_user)):
     limit = max(1, min(limit, 200))
     with closing(db()) as conn:
         member = conn.execute(
@@ -1460,7 +1579,10 @@ def get_messages(chat_id: int, before: Optional[int] = None, limit: int = 60,
                "FROM messages msg JOIN users u ON u.id = msg.user_id WHERE msg.chat_id = ? AND msg.id > ? "
                "AND NOT EXISTS (SELECT 1 FROM message_hidden mh WHERE mh.message_id = msg.id AND mh.user_id = ?)")
         params: list = [chat_id, hidden_up_to, user["id"]]
-        if before:
+        if around_id:
+            sql += " AND msg.id < ?"
+            params.append(around_id + max(1, min(limit, 200)) // 2 + 1)
+        elif before:
             sql += " AND msg.id < ?"
             params.append(before)
         sql += " ORDER BY msg.id DESC LIMIT ?"
@@ -1479,8 +1601,8 @@ def _message_row(conn: sqlite3.Connection, msg_id: int) -> sqlite3.Row:
 
 def _message_payload(conn: sqlite3.Connection, msg_id: int) -> dict:
     row = _message_row(conn, msg_id)
-    return message_public(row, reply_public(conn, row["reply_to"]),
-                          media_public(conn, row["media_id"]))
+    return _decorate_message(conn, message_public(
+        row, reply_public(conn, row["reply_to"]), media_public(conn, row["media_id"])))
 
 
 def _message_preview(text: str, media: Optional[dict]) -> str:
@@ -1700,6 +1822,116 @@ async def forward_message(chat_id: int, data: ForwardIn, user=Depends(current_us
     await _announce_message(members, titles, payload, user,
                             _message_preview(text, payload.get("media")))
     return payload
+
+
+@app.put("/api/chats/{chat_id}/messages/{message_id}")
+async def edit_message(chat_id: int, message_id: int, data: EditMessageIn,
+                       user=Depends(current_user)):
+    text = data.text.strip()
+    if not text:
+        raise HTTPException(400, "Сообщение не может быть пустым")
+    with closing(db()) as conn, conn:
+        member = conn.execute("SELECT 1 FROM chat_members WHERE chat_id=? AND user_id=?",
+                              (chat_id, user["id"])).fetchone()
+        if not member:
+            raise HTTPException(403, "Нет доступа к этому чату")
+        msg = conn.execute("SELECT * FROM messages WHERE id=? AND chat_id=?",
+                           (message_id, chat_id)).fetchone()
+        if not msg:
+            raise HTTPException(404, "Сообщение не найдено")
+        if msg["user_id"] != user["id"]:
+            raise HTTPException(403, "Редактировать можно только свои сообщения")
+        if int(time.time()) - msg["created_at"] > 48 * 3600:
+            raise HTTPException(400, "С момента отправки прошло больше 48 часов")
+        conn.execute("UPDATE messages SET text=?, edited_at=? WHERE id=?",
+                     (text, int(time.time()), message_id))
+        payload = _message_payload(conn, message_id)
+        members = chat_member_ids(conn, chat_id)
+    await hub.broadcast(members, {"type": "message_updated", "message": payload})
+    return payload
+
+
+ALLOWED_REACTIONS = {"👍", "❤️", "😂", "😮", "😢", "🔥", "🎉", "🙏"}
+
+
+@app.post("/api/chats/{chat_id}/messages/{message_id}/reactions")
+async def toggle_reaction(chat_id: int, message_id: int, data: ReactionIn,
+                          user=Depends(current_user)):
+    emoji = data.emoji
+    if emoji not in ALLOWED_REACTIONS:
+        raise HTTPException(400, "Такая реакция не поддерживается")
+    with closing(db()) as conn, conn:
+        if not conn.execute("SELECT 1 FROM chat_members WHERE chat_id=? AND user_id=?",
+                             (chat_id, user["id"])).fetchone():
+            raise HTTPException(403, "Нет доступа к этому чату")
+        if not conn.execute("SELECT 1 FROM messages WHERE id=? AND chat_id=?",
+                            (message_id, chat_id)).fetchone():
+            raise HTTPException(404, "Сообщение не найдено")
+        existing = conn.execute("SELECT 1 FROM message_reactions WHERE message_id=? AND user_id=? AND emoji=?",
+                                (message_id, user["id"], emoji)).fetchone()
+        if existing:
+            conn.execute("DELETE FROM message_reactions WHERE message_id=? AND user_id=? AND emoji=?",
+                         (message_id, user["id"], emoji))
+        else:
+            conn.execute("INSERT INTO message_reactions(message_id,user_id,emoji,created_at) VALUES(?,?,?,?)",
+                         (message_id, user["id"], emoji, int(time.time())))
+        payload = _message_payload(conn, message_id)
+        members = chat_member_ids(conn, chat_id)
+    await hub.broadcast(members, {"type": "reactions_updated", "message": payload})
+    return payload["reactions"]
+
+
+@app.post("/api/chats/{chat_id}/messages/{message_id}/pin")
+async def toggle_pin(chat_id: int, message_id: int, user=Depends(current_user)):
+    with closing(db()) as conn, conn:
+        membership = conn.execute("SELECT role FROM chat_members WHERE chat_id=? AND user_id=?",
+                                  (chat_id, user["id"])).fetchone()
+        if not membership:
+            raise HTTPException(403, "Нет доступа к этому чату")
+        chat = conn.execute("SELECT * FROM chats WHERE id=?", (chat_id,)).fetchone()
+        msg = conn.execute("SELECT id FROM messages WHERE id=? AND chat_id=?", (message_id, chat_id)).fetchone()
+        if not msg or not chat:
+            raise HTTPException(404, "Сообщение не найдено")
+        if chat["type"] == "group" and user["id"] != chat["created_by"] and membership["role"] != "admin":
+            raise HTTPException(403, "Закреплять сообщения могут администраторы группы")
+        current = conn.execute("SELECT message_id FROM pinned_messages WHERE chat_id=?", (chat_id,)).fetchone()
+        if current and current["message_id"] == message_id:
+            conn.execute("DELETE FROM pinned_messages WHERE chat_id=?", (chat_id,))
+            pinned = False
+        else:
+            conn.execute("INSERT INTO pinned_messages(chat_id,message_id,pinned_by,pinned_at) VALUES(?,?,?,?) "
+                         "ON CONFLICT(chat_id) DO UPDATE SET message_id=excluded.message_id, "
+                         "pinned_by=excluded.pinned_by, pinned_at=excluded.pinned_at",
+                         (chat_id, message_id, user["id"], int(time.time())))
+            pinned = True
+        members = chat_member_ids(conn, chat_id)
+    await hub.broadcast(members, {"type": "pin_updated", "chat_id": chat_id,
+                                  "message_id": message_id if pinned else None})
+    return {"ok": True, "pinned": pinned, "message_id": message_id if pinned else None}
+
+
+@app.get("/api/chats/{chat_id}/messages/search")
+def search_messages(chat_id: int, q: str = Query(..., min_length=1, max_length=120),
+                    limit: int = 50, user=Depends(current_user)):
+    words = [w for w in _fold(q.strip()).split() if w]
+    if not words:
+        return []
+    with closing(db()) as conn:
+        if not conn.execute("SELECT 1 FROM chat_members WHERE chat_id=? AND user_id=?",
+                             (chat_id, user["id"])).fetchone():
+            raise HTTPException(403, "Нет доступа к этому чату")
+        rows = conn.execute("SELECT msg.*, u.display_name AS author_name, u.avatar_color AS author_color, "
+                            "u.avatar_ver AS author_avatar_ver FROM messages msg JOIN users u ON u.id=msg.user_id "
+                            "WHERE msg.chat_id=? ORDER BY msg.id DESC LIMIT 5000", (chat_id,)).fetchall()
+        hidden = {r["message_id"] for r in conn.execute(
+            "SELECT message_id FROM message_hidden WHERE user_id=?", (user["id"],)).fetchall()}
+        hidden_up_to = chat_hidden_up_to(conn, chat_id, user["id"])
+        found = [r for r in rows if r["id"] not in hidden and r["id"] > hidden_up_to
+                 and all(w in _fold(r["text"] or "") for w in words)]
+        found = found[:max(1, min(int(limit), 100))]
+        out = public_messages(conn, found)
+    return [{"id": m["id"], "created_at": m["created_at"], "author_name": m["author_name"],
+             "text": m["text"][:220], "message": m} for m in out]
 
 
 @app.post("/api/chats/{chat_id}/read")
@@ -2007,14 +2239,80 @@ async def push_test(user=Depends(current_user)):
     return {"ok": True, "sent": sent, "enabled": bool(PUSH_LIB and VAPID_PUBLIC)}
 
 
+@app.put("/api/chats/{chat_id}")
+async def rename_group(chat_id: int, data: GroupTitleIn, user=Depends(current_user)):
+    title = data.title.strip()
+    if not title:
+        raise HTTPException(400, "Название не может быть пустым")
+    with closing(db()) as conn, conn:
+        row = conn.execute("SELECT c.type,c.created_by,m.role FROM chats c JOIN chat_members m "
+                           "ON m.chat_id=c.id WHERE c.id=? AND m.user_id=?", (chat_id,user["id"])).fetchone()
+        if not row: raise HTTPException(403, "Нет доступа к этому чату")
+        if row["type"] != "group": raise HTTPException(400, "Это не группа")
+        if user["id"] != row["created_by"] and row["role"] != "admin":
+            raise HTTPException(403, "Переименовывать группу может администратор")
+        conn.execute("UPDATE chats SET title=? WHERE id=?", (title,chat_id))
+        members=chat_member_ids(conn,chat_id)
+        packets=[(uid,chat_payload(conn,chat_id,uid)) for uid in members]
+    for uid,packet in packets:
+        if packet: await hub.send(uid,{"type":"chat_upsert","chat":packet})
+    return {"ok":True,"title":title}
+
+
+@app.put("/api/chats/{chat_id}/members/{member_id}")
+async def set_member_role(chat_id: int, member_id: int, data: MemberRoleIn, user=Depends(current_user)):
+    with closing(db()) as conn, conn:
+        row=conn.execute("SELECT c.type,c.created_by,m.role FROM chats c JOIN chat_members m "
+                         "ON m.chat_id=c.id WHERE c.id=? AND m.user_id=?",(chat_id,user["id"])).fetchone()
+        target=conn.execute("SELECT role FROM chat_members WHERE chat_id=? AND user_id=?",(chat_id,member_id)).fetchone()
+        if not row or not target: raise HTTPException(404,"Участник не найден")
+        if row["type"] != "group": raise HTTPException(400,"Это не группа")
+        if user["id"] != row["created_by"]: raise HTTPException(403,"Назначать администраторов может создатель группы")
+        if member_id == row["created_by"] and data.role != "admin":
+            raise HTTPException(400,"Создатель должен оставаться администратором")
+        conn.execute("UPDATE chat_members SET role=? WHERE chat_id=? AND user_id=?",(data.role,chat_id,member_id))
+        members=chat_member_ids(conn,chat_id)
+        packets=[(uid,chat_payload(conn,chat_id,uid)) for uid in members]
+    for uid,packet in packets:
+        if packet: await hub.send(uid,{"type":"chat_upsert","chat":packet})
+    return {"ok":True,"role":data.role}
+
+
+@app.delete("/api/chats/{chat_id}/members/{member_id}")
+async def remove_group_member(chat_id: int, member_id: int, user=Depends(current_user)):
+    with closing(db()) as conn, conn:
+        row=conn.execute("SELECT c.type,c.created_by,m.role FROM chats c JOIN chat_members m "
+                         "ON m.chat_id=c.id WHERE c.id=? AND m.user_id=?",(chat_id,user["id"])).fetchone()
+        target=conn.execute("SELECT role FROM chat_members WHERE chat_id=? AND user_id=?",(chat_id,member_id)).fetchone()
+        if not row or not target: raise HTTPException(404,"Участник не найден")
+        if row["type"] != "group": raise HTTPException(400,"Это не группа")
+        if user["id"] != member_id and user["id"] != row["created_by"] and row["role"] != "admin":
+            raise HTTPException(403,"Удалять участников может администратор")
+        if member_id == row["created_by"]: raise HTTPException(400,"Создателя группы нельзя удалить")
+        conn.execute("DELETE FROM chat_members WHERE chat_id=? AND user_id=?",(chat_id,member_id))
+        conn.execute("DELETE FROM message_hidden WHERE user_id=? AND message_id IN (SELECT id FROM messages WHERE chat_id=?)",
+                     (member_id,chat_id))
+        members=chat_member_ids(conn,chat_id)
+        packets=[(uid,chat_payload(conn,chat_id,uid)) for uid in members]
+    await hub.send(member_id,{"type":"chat_removed","chat_id":chat_id})
+    for uid,packet in packets:
+        if packet: await hub.send(uid,{"type":"chat_upsert","chat":packet})
+    return {"ok":True}
+
+
 @app.post("/api/chats/{chat_id}/members")
 async def add_member(chat_id: int, data: MemberIn, user=Depends(current_user)):
     now = int(time.time())
     with closing(db()) as conn, conn:
-        mine = conn.execute("SELECT 1 FROM chat_members WHERE chat_id = ? AND user_id = ?",
+        mine = conn.execute("SELECT m.role, c.created_by, c.type FROM chat_members m JOIN chats c "
+                            "ON c.id=m.chat_id WHERE m.chat_id=? AND m.user_id=?",
                             (chat_id, user["id"])).fetchone()
         if not mine:
-            raise HTTPException(403, "\u041d\u0435\u0442 \u0434\u043e\u0441\u0442\u0443\u043f\u0430 \u043a \u044d\u0442\u043e\u043c\u0443 \u0447\u0430\u0442\u0443")
+            raise HTTPException(403, "Нет доступа к этому чату")
+        if mine["type"] != "group":
+            raise HTTPException(400, "Участников можно добавлять только в группу")
+        if user["id"] != mine["created_by"] and mine["role"] != "admin":
+            raise HTTPException(403, "Добавлять участников могут только администраторы")
         target = conn.execute("SELECT * FROM users WHERE id = ?", (data.user_id,)).fetchone()
         if target is None:
             raise HTTPException(404, "\u041f\u043e\u043b\u044c\u0437\u043e\u0432\u0430\u0442\u0435\u043b\u044c \u043d\u0435 \u043d\u0430\u0439\u0434\u0435\u043d")

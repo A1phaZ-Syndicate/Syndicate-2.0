@@ -1,3 +1,61 @@
+ВЕРСИЯ 6.21 — 21 декабря 2026, сообщения и инструменты групп
+
+ДОБАВЛЕНО
+- Редактирование своих текстовых сообщений (до 48 часов).
+- Реакции: 👍 ❤️ 😂 😮 😢 🔥 🎉 🙏, персональное переключение и realtime.
+- Одно закреплённое сообщение на чат; в группе закрепляют администраторы/создатель.
+- Переименование группы, добавление/удаление участников, назначение/снятие администраторов;
+  создатель защищён от удаления и потери роли.
+- Поиск по текущей переписке и переход к найденному сообщению.
+- Новые таблицы создаются при старте, существующие сообщения не удаляются.
+- Service worker shell обновлён до v18.
+
+ВЕРСИЯ 6.20 — 21 декабря 2026, автоматические проверяемые резервные копии
+
+ДОБАВЛЕНО
+- Ежедневный SQLite online-backup без остановки приложения; атомарная публикация архива.
+- Архив содержит базу, медиа, аватары и сгенерированный секрет; SHA-256 manifest/sidecar.
+- SQLite integrity_check и проверка ZIP перед публикацией, хранение до 14 копий.
+- Ошибки/успех видны в логах; добавлены README-инструкция и BACKUP_DIR/BACKUP_ENABLED.
+
+ВЕРСИЯ 6.19 — 21 декабря 2026, SVG-иконка создания группы
+
+ИСПРАВЛЕНО
+- На части компьютеров вместо символа «＋» в кнопке «Создать группу» показывался квадрат
+  с крестом: шрифт/браузер не имел глифа U+FF0B.
+- Символ заменён на встроенную SVG-иконку «участники +», независимую от шрифтов и внешних
+  ресурсов; добавлен aria-label для доступности.
+- Версия интерфейса и кэш service worker обновлены до 6.19 / syndicate-shell-v17.
+- Проверки: node --check static/app.js, node --check static/sw.js и тесты интерфейса.
+
+ВЕРСИЯ 6.18 — 17 декабря 2026, исправление сборки APK без google-services.json
+
+ЧТО СДЕЛАНО В 6.18
+------------------
+ОШИБКА ПРИ СБОРКЕ APK — ИСПРАВЛЕНА
+- Причина: в android/app/build.gradle.kts плагин com.google.gms.google-services был подключён
+  всегда, а файла android/app/google-services.json в архиве нет. Сборка падала на задаче
+  processDebugGoogleServices: «File google-services.json is missing. The Google Services Plugin
+  cannot function without it.»
+- Теперь плагин подключается только если android/app/google-services.json есть:
+    if (file("google-services.json").exists()) { apply(plugin = "com.google.gms.google-services") }
+  Без файла APK собирается и приложение работает (уведомления — пока приложение открыто).
+  С файлом в android/app/ — всё как раньше, push в закрытом приложении работают; править код
+  не нужно, только пересобрать APK.
+- В workflow «Собрать APK» перед сборкой добавлен шаг «Проверить google-services.json»:
+  пишет в лог, на месте ли файл, и при отсутствии даёт пометку, что push в закрытом
+  приложении не войдут в этот APK (error это не валит).
+- Firebase-библиотеки (firebase-bom, firebase-messaging) остались в зависимостях; вызов
+  FirebaseMessaging в MainActivity уже обёрнут в try/catch — без Firebase приложение не падает.
+
+ВЕРСИЯ И ФАЙЛЫ
+- Версия интерфейса 6.18 (APP_VERSION, ?v=, service worker syndicate-shell-v16).
+- Изменены: android/app/build.gradle.kts, .github/workflows/build-apk.yml, static/index.html,
+  static/sw.js, static/app.js (APP_VERSION 6.18), tests/test_db_shared.py, tests/test_speed.py,
+  README.md, 02-ANDROID-APK.md, 04-FCM-CLOSED-APP.md, VERSION.txt.
+- MainActivity.java, версия APK (versionName 1.5), ключ подписи (android/syndicate-release.jks)
+  и versionCode не менялись.
+
 ВЕРСИЯ 6.17 — 17 декабря 2026, кнопка «Покинуть чат» (выйти из группы по-настоящему)
 
 ЧТО СДЕЛАНО В 6.17

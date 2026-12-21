@@ -12,7 +12,7 @@
 <meta name="apple-mobile-web-app-title" content="Синдикат">
 <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
 <link rel="icon" href="/static/icons/icon-32.png">
-<link rel="stylesheet" href="/static/style.css?v=6.17">
+<link rel="stylesheet" href="/static/style.css?v=6.21">
 </head>
 <body>
 
@@ -48,7 +48,15 @@
         </div>
       </div>
       <div class="side-actions">
-        <button id="btn-new-group" title="Новый чат">＋</button>
+        <button id="btn-new-group" title="Создать группу" aria-label="Создать группу">
+          <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+            <circle cx="8.5" cy="8" r="3"></circle>
+            <path d="M2.8 19.5c.4-3 2.4-4.8 5.7-4.8s5.3 1.8 5.7 4.8"></path>
+            <circle cx="16.3" cy="10" r="2.4"></circle>
+            <path d="M15.1 15c2.5.1 4 1.6 4.4 4"></path>
+            <path d="M18.3 2.8v5.2M15.7 5.4h5.2"></path>
+          </svg>
+        </button>
         <button id="btn-logout" title="Выйти">⌫</button>
       </div>
     </header>
@@ -81,8 +89,13 @@
           <div id="chat-subtitle" class="chat-subtitle"></div>
         </div>
         <!-- Покинуть чат: выйти из группы (или убрать личный чат у себя) — с подтверждением. -->
+        <div class="chat-tools">
+          <button type="button" id="btn-chat-search" class="chat-tool" title="Поиск по переписке" aria-label="Поиск по переписке">⌕</button>
+          <button type="button" id="btn-group-manage" class="chat-tool hidden" title="Управление группой" aria-label="Управление группой">⋯</button>
+        </div>
         <button type="button" id="btn-leave-chat" class="chat-leave" title="Покинуть чат" aria-label="Покинуть чат">Покинуть</button>
       </header>
+      <button type="button" id="pinned-bar" class="pinned-bar hidden"></button>
 
       <div id="messages" class="messages"></div>
       <div id="typing" class="typing-line"></div>
@@ -129,6 +142,15 @@
   <button id="lightbox-close" class="lightbox-close" title="Закрыть">✕</button>
 </div>
 
+<div id="search-modal" class="modal hidden">
+  <div class="modal-card search-card">
+    <h2>Поиск по переписке</h2>
+    <input id="message-search" placeholder="Слова для поиска" autocomplete="off" maxlength="120">
+    <div id="message-search-results" class="modal-people search-results"></div>
+    <div class="modal-actions"><button id="search-close" class="ghost">Закрыть</button></div>
+  </div>
+</div>
+
 <div id="forward-modal" class="modal hidden">
   <div class="modal-card">
     <h2>Переслать</h2>
@@ -143,6 +165,13 @@
 
 <div id="msg-actions" class="sheet hidden">
   <div class="sheet-card">
+    <div class="reaction-picker" aria-label="Быстрые реакции">
+      <button type="button" data-act="react" data-emoji="👍">👍</button><button type="button" data-act="react" data-emoji="❤️">❤️</button>
+      <button type="button" data-act="react" data-emoji="😂">😂</button><button type="button" data-act="react" data-emoji="😮">😮</button>
+      <button type="button" data-act="react" data-emoji="🔥">🔥</button><button type="button" data-act="react" data-emoji="🎉">🎉</button>
+    </div>
+    <button type="button" class="sheet-item hidden" data-act="edit">✎ Редактировать</button>
+    <button type="button" class="sheet-item" data-act="pin">⌖ Закрепить</button>
     <button type="button" class="sheet-item" data-act="reply">↩ Ответить</button>
     <button type="button" class="sheet-item" data-act="forward">↪ Переслать</button>
     <button type="button" class="sheet-item" data-act="save">⬇ Сохранить</button>
@@ -196,6 +225,6 @@
   <button id="install-close" class="install-close" title="Скрыть">✕</button>
 </div>
 
-<script src="/static/app.js?v=6.17"></script>
+<script src="/static/app.js?v=6.21"></script>
 </body>
 </html>

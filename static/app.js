@@ -3,7 +3,7 @@
   "use strict";
 
   const $ = (sel) => document.querySelector(sel);
-  const APP_VERSION = "6.17";
+  const APP_VERSION = "6.21";
   window.__syndicateVersion = APP_VERSION;
 
   // Страница могла прийти из старого кеша (service worker отдаёт её из кеша) и
@@ -34,6 +34,8 @@
     pendingFile: null,
     authMode: "login",
     openSeq: 0,
+    currentMessages: [],
+    searchTimer: null,
   };
 
   /* ---- что помним на устройстве между запусками ----
@@ -518,6 +520,8 @@
     paintAvatar($("#chat-avatar"),
       headPeer ? headPeer.avatar_color : "#5e8bb5", title, headPeer ? headPeer.avatar : null);
     $("#chat-subtitle").textContent = chatSubtitle(chat);
+    $("#btn-group-manage").classList.toggle("hidden", chat.type !== "group");
+    renderPinnedBar(chat);
     const typingEl = $("#typing");
     if (typingEl) typingEl.innerHTML = "";
     state.replyTo = null;
@@ -553,6 +557,7 @@
       return;
     }
     if (seq !== state.openSeq) return; // пока ждали, открыли другой чат
+    state.currentMessages = messages;
     const same = Array.isArray(cached) && cached.length === messages.length &&
       (!messages.length || cached[cached.length - 1].id === messages[messages.length - 1].id);
     if (!same) {
@@ -564,6 +569,7 @@
       pinScroll(chatId, keep);
     }
     cacheSet(K.msgs(chatId), messages);
+    renderPinnedBar(chat);
     markRead(chatId, messages.length ? messages[messages.length - 1].id : 0);
     renderChatList();
   }
@@ -772,7 +778,11 @@
         `></div>`;
     }
     if (m.text) html += `<span class="text">${esc(m.text)}</span>`;
-    html += `<span class="meta">${fmtTime(m.created_at)}${own ? " ✓" : ""}` +
+    if (m.reactions && m.reactions.length) {
+      html += `<div class="reaction-list">` + m.reactions.map((r) =>
+        `<button type="button" class="reaction-pill${(r.users || []).includes(state.me.id) ? " mine" : ""}" data-emoji="${esc(r.emoji)}" title="${Number(r.count)} реакций">${esc(r.emoji)} ${Number(r.count)}</button>`).join("") + `</div>`;
+    }
+    html += `<span class="meta">${fmtTime(m.created_at)}${m.edited_at ? '<span class="edited-mark">изм.</span>' : ""}${own ? " ✓" : ""}` +
       `<button type="button" class="reply-btn" title="Ответить">↩</button></span>`;
     b.innerHTML = html;
 
@@ -789,6 +799,9 @@
     }
     const replyBtn = b.querySelector(".reply-btn");
     if (replyBtn) replyBtn.addEventListener("click", (e) => { e.stopPropagation(); startReply(m); });
+    b.querySelectorAll(".reaction-pill").forEach((btn) => btn.addEventListener("click", (e) => {
+      e.stopPropagation(); toggleReaction(m, btn.dataset.emoji);
+    }));
 
     wrap.appendChild(av);
     wrap.appendChild(b);
@@ -809,6 +822,10 @@
       box.appendChild(sep);
     }
     box.appendChild(bubble(m, false));
+    if (state.activeId === m.chat_id) {
+      state.currentMessages = state.currentMessages || [];
+      if (!state.currentMessages.some((x) => x.id === m.id)) state.currentMessages.push(m);
+    }
     if (!opts.quiet) { // quiet — догрузка пропущенного после обрыва, место чтения не трогаем
       if (m.user_id === state.me.id) releaseScrollPin(false);
       if (near || m.user_id === state.me.id) box.scrollTop = box.scrollHeight;
@@ -849,6 +866,12 @@
     saveBtn.classList.toggle("hidden", !hasMedia);
     if (hasMedia) saveBtn.textContent = m.media.kind === "file" ? "⬇ Сохранить файл" : "⬇ Сохранить фото";
     sheet.querySelector('[data-act="copy"]').classList.toggle("hidden", !m.text);
+    sheet.querySelector('[data-act="edit"]').classList.toggle("hidden", m.user_id !== state.me.id || !m.text);
+    const chat = state.chats.find((c) => c.id === m.chat_id);
+    const canPin = !chat || chat.type !== "group" || chat.created_by === state.me.id || chat.my_role === "admin";
+    const pinBtn = sheet.querySelector('[data-act="pin"]');
+    pinBtn.classList.toggle("hidden", !canPin);
+    pinBtn.textContent = chat && chat.pinned_message_id === m.id ? "⌖ Открепить" : "⌖ Закрепить";
     sheet.classList.remove("hidden");
   }
 
@@ -868,6 +891,9 @@
     else if (act === "forward") openForward(m);
     else if (act === "save") saveMedia(m.media);
     else if (act === "copy") copyText(m.text);
+    else if (act === "edit") editMessage(m);
+    else if (act === "pin") togglePin(m);
+    else if (act === "react") toggleReaction(m, btn.dataset.emoji);
     else if (act === "delete") openDeleteMessage(m);
   });
 
@@ -889,6 +915,143 @@
       openMessageActions(m);
     });
   }
+
+  function updateMessage(m) {
+    state.currentMessages = (state.currentMessages || []).map((x) => x.id === m.id ? m : x);
+    cacheSet(K.msgs(m.chat_id), state.currentMessages);
+    if (state.activeId === m.chat_id) {
+      const box = $("#messages");
+      const pos = scrollPos(box);
+      renderMessages(state.currentMessages, { position: pos });
+    }
+    const chat = state.chats.find((c) => c.id === m.chat_id);
+    if (chat && chat.last_message && chat.last_message.id === m.id) chat.last_message = m;
+    renderChatList();
+  }
+
+  async function editMessage(m) {
+    const text = window.prompt("Изменить сообщение:", m.text || "");
+    if (text === null || !text.trim() || text.trim() === m.text) return;
+    try { updateMessage(await api(`/api/chats/${m.chat_id}/messages/${m.id}`, { method:"PUT", body:{text:text.trim()} })); }
+    catch (ex) { toast(ex.message, "error"); }
+  }
+
+  async function toggleReaction(m, emoji) {
+    if (!emoji) return;
+    try {
+      const reactions = await api(`/api/chats/${m.chat_id}/messages/${m.id}/reactions`, { method:"POST", body:{emoji} });
+      updateMessage(Object.assign({}, m, { reactions }));
+    } catch (ex) { toast(ex.message, "error"); }
+  }
+
+  function renderPinnedBar(chat) {
+    const bar = $("#pinned-bar");
+    if (!bar) return;
+    const msg = chat && (state.currentMessages || []).find((m) => m.id === chat.pinned_message_id);
+    bar.classList.toggle("hidden", !chat || !chat.pinned_message_id);
+    bar.textContent = chat && chat.pinned_message_id
+      ? `⌖ Закреплено: ${msg ? ((msg.author_name || "") + " — " + (msg.text || (msg.media ? "вложение" : "сообщение"))) : "перейти к сообщению"}`
+      : "";
+    bar.onclick = async () => {
+      if (!chat || !chat.pinned_message_id) return;
+      await loadMessageContext(chat.id, chat.pinned_message_id);
+    };
+  }
+
+  async function togglePin(m) {
+    try {
+      await api(`/api/chats/${m.chat_id}/messages/${m.id}/pin`, { method:"POST" });
+      await reloadChats();
+      const chat = state.chats.find((c) => c.id === m.chat_id);
+      renderPinnedBar(chat);
+      toast(chat && chat.pinned_message_id === m.id ? "Сообщение закреплено" : "Сообщение откреплено");
+    } catch (ex) { toast(ex.message, "error"); }
+  }
+
+  async function loadMessageContext(chatId, messageId) {
+    try {
+      const messages = await api(`/api/chats/${chatId}/messages?around_id=${messageId}&limit=60`);
+      state.currentMessages = messages;
+      cacheSet(K.msgs(chatId), messages);
+      renderMessages(messages);
+      requestAnimationFrame(() => {
+        const node = document.querySelector(`.msg[data-id="${Number(messageId)}"]`);
+        if (node) { node.scrollIntoView({ block:"center" }); node.classList.add("search-hit"); setTimeout(() => node.classList.remove("search-hit"), 1800); }
+      });
+    } catch (ex) { toast(ex.message, "error"); }
+  }
+
+  function openMessageSearch() {
+    if (!state.activeId) return;
+    $("#search-modal").classList.remove("hidden");
+    $("#message-search").value = "";
+    $("#message-search-results").innerHTML = "";
+    $("#message-search").focus();
+  }
+  $("#btn-chat-search")?.addEventListener("click", openMessageSearch);
+  $("#search-close")?.addEventListener("click", () => $("#search-modal").classList.add("hidden"));
+  $("#search-modal")?.addEventListener("click", (e) => { if (e.target.id === "search-modal") e.currentTarget.classList.add("hidden"); });
+  $("#message-search")?.addEventListener("input", (e) => {
+    clearTimeout(state.searchTimer);
+    const q = e.target.value.trim();
+    const results = $("#message-search-results");
+    if (q.length < 2) { results.innerHTML = ""; return; }
+    const chatId = state.activeId;
+    state.searchTimer = setTimeout(async () => {
+      try {
+        const hits = await api(`/api/chats/${chatId}/messages/search?q=${encodeURIComponent(q)}`);
+        if (state.activeId !== chatId || $("#message-search").value.trim() !== q) return;
+        results.innerHTML = "";
+        if (!hits.length) { results.innerHTML = '<div class="sheet-sub">Ничего не найдено</div>'; return; }
+        for (const hit of hits) {
+          const btn = document.createElement("button"); btn.className = "search-result"; btn.type = "button";
+          const small = document.createElement("small"); small.textContent = `${hit.author_name} · ${new Date(hit.created_at*1000).toLocaleString("ru-RU")}`;
+          const text = document.createElement("span"); text.textContent = hit.text || "Вложение";
+          btn.append(small,text); btn.addEventListener("click", async () => {
+            $("#search-modal").classList.add("hidden"); await loadMessageContext(chatId, hit.id);
+          }); results.appendChild(btn);
+        }
+      } catch (ex) { results.textContent = ex.message; }
+    }, 250);
+  });
+
+  async function manageGroup() {
+    const chat = state.chats.find((c) => c.id === state.activeId);
+    if (!chat || chat.type !== "group") return;
+    const admin = chat.created_by === state.me.id || chat.my_role === "admin";
+    const actions = admin ? "1 — переименовать\n2 — добавить участника\n3 — удалить участника\n4 — права администратора" : "1 — список участников";
+    const choice = window.prompt(`Группа «${chat.title}»\nУчастники: ${chat.members.map((m) => m.display_name + (m.role === "admin" ? " (админ)" : "")).join(", ")}\n\n${actions}`);
+    if (choice === null) return;
+    try {
+      if (!admin) return;
+      if (choice.trim() === "1") {
+        const title = window.prompt("Новое название группы:", chat.title);
+        if (title && title.trim()) await api(`/api/chats/${chat.id}`, { method:"PUT", body:{title:title.trim()} });
+      } else if (choice.trim() === "2") {
+        const q = window.prompt("Имя или логин участника для поиска:"); if (!q) return;
+        const people = await api(`/api/users?q=${encodeURIComponent(q)}&limit=20`);
+        if (!people.length) { toast("Пользователи не найдены"); return; }
+        const list = people.map((p,i) => `${i+1}. ${p.display_name} (@${p.username})${chat.members.some(m=>m.id===p.id)?" — уже в группе":""}`).join("\n");
+        const n = Number(window.prompt(`${list}\nНомер участника:`)); const person=people[n-1];
+        if (person && !chat.members.some(m=>m.id===person.id)) await api(`/api/chats/${chat.id}/members`,{method:"POST",body:{user_id:person.id}});
+      } else if (choice.trim() === "3" || choice.trim() === "4") {
+        const eligible = chat.members.filter(m => m.id !== chat.created_by);
+        if (!eligible.length) { toast("Других участников нет"); return; }
+        const list = eligible.map((m,i)=>`${i+1}. ${m.display_name} (${m.role||"member"})`).join("\n");
+        const n=Number(window.prompt(`${list}\nНомер участника:`)); const person=eligible[n-1]; if(!person)return;
+        if (choice.trim() === "3") {
+          if(window.confirm(`Удалить ${person.display_name} из группы?`)) await api(`/api/chats/${chat.id}/members/${person.id}`,{method:"DELETE"});
+        } else {
+          const role=person.role === "admin" ? "member" : "admin";
+          if(window.confirm(`${role === "admin" ? "Назначить администратором" : "Снять права администратора у"} ${person.display_name}?`))
+            await api(`/api/chats/${chat.id}/members/${person.id}`,{method:"PUT",body:{role}});
+        }
+      }
+      await reloadChats();
+      const fresh=state.chats.find(c=>c.id===chat.id); if(fresh) openChat(fresh.id);
+    } catch(ex) { toast(ex.message,"error"); }
+  }
+  $("#btn-group-manage")?.addEventListener("click", manageGroup);
 
   /* ---- удаление сообщения: у себя или у всех (у собеседника) ---- */
 
@@ -1468,6 +1631,17 @@
         clearTyping(msg.chat_id);
       }
       renderChatList();
+    } else if (data.type === "message_updated" || data.type === "reactions_updated") {
+      if (data.message) updateMessage(data.message);
+    } else if (data.type === "pin_updated") {
+      const chat=state.chats.find(c=>c.id===data.chat_id);
+      if(chat) chat.pinned_message_id=data.message_id || null;
+      if(state.activeId===data.chat_id) renderPinnedBar(chat);
+      renderChatList();
+    } else if (data.type === "chat_removed") {
+      state.chats=state.chats.filter(c=>c.id!==data.chat_id);
+      if(state.activeId===data.chat_id) showEmptyPane();
+      renderChatList();
     } else if (data.type === "message_deleted") {
       if (data.chat_id === state.activeId) removeMessageNode(data.message_id);
       forgetCachedMessage(data.chat_id, data.message_id);
@@ -1480,6 +1654,13 @@
       renderChatList();
     } else if (data.type === "chat_upsert") {
       upsertChat(data.chat);
+      if (data.chat && data.chat.id === state.activeId) {
+        const title = data.chat.type === "direct" ? (otherMember(data.chat)?.display_name || "Чат") : data.chat.title;
+        $("#chat-title").textContent = title;
+        $("#chat-subtitle").textContent = chatSubtitle(data.chat);
+        $("#btn-group-manage").classList.toggle("hidden", data.chat.type !== "group");
+        renderPinnedBar(data.chat);
+      }
       renderChatList();
     } else if (data.type === "user_registered") {
       if (data.user && state.me && data.user.id !== state.me.id) {

@@ -1,6 +1,13 @@
 plugins {
     id("com.android.application")
-    id("com.google.gms.google-services")
+}
+
+// Firebase (google-services) подключается только когда есть файл настроек проекта —
+// android/app/google-services.json. В архив он не входит: он свой у каждого проекта Firebase.
+// Без файла APK всё равно собирается и приложение работает (уведомления — пока оно открыто).
+// Как только файл положат в android/app/, плагин включится сам — править код не нужно.
+if (file("google-services.json").exists()) {
+    apply(plugin = "com.google.gms.google-services")
 }
 
 // Постоянный ключ подписи. Он лежит рядом — android/syndicate-release.jks.

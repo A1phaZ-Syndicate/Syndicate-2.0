@@ -136,7 +136,9 @@ https://syndicate-a1phaz.msk1.amvera.tech
 
 **Уведомления.** Работают и при полностью закрытом приложении — через Firebase.
 Для этого нужен свой проект в Firebase и файл `android/app/google-services.json`
-в репозитории: **без него сборка APK упадёт**. Пошагово — `04-FCM-CLOSED-APP.md`.
+в репозитории. С версии 6.18 **без него сборка APK не падает**: APK собирается и работает,
+уведомления приходят, пока приложение открыто; push в закрытом приложении включатся сами,
+как только файл окажется в `android/app/` и APK пересоберут. Пошагово — `04-FCM-CLOSED-APP.md`.
 
 **Чего нет:** групповых звонков, шифрования переписки и медиафайлов. Для них нужен push-сервер
 (Firebase), а он требует отдельной настройки. Скажи, если нужно — сделаю следующим
@@ -303,3 +305,35 @@ web.evaluateJavascript("(function(){try{return !!(window.syndicateBack && window
 Стрелка «‹» и системная «Назад» Android по-прежнему возвращают к списку чатов, но не выходят из него.
 `MainActivity` с версии 6.16 не менялся: APK 1.5 (versionName 1.5) достаточно, если сервер обновлён
 до 6.17. Проверки: `python3 tests/test_leave.py` (25), `node tests/test_dom.js` (31).
+
+
+## Версия 6.18 — сборка APK без google-services.json (исправление ошибки сборки)
+
+Раньше плагин Firebase (`com.google.gms.google-services`) подключался в
+`android/app/build.gradle.kts` всегда, а `android/app/google-services.json` в архив не входит —
+сборка падала на задаче `processDebugGoogleServices` с ошибкой
+`File google-services.json is missing. The Google Services Plugin cannot function without it.`
+
+Теперь плагин подключается, только если файл есть:
+
+- **без `google-services.json`** — `gradle assembleDebug` собирает APK; приложение работает,
+  уведомления приходят, пока оно открыто; шаг workflow «Проверить google-services.json»
+  пишет в лог пометку, что push в закрытом приложении не включены;
+- **с `google-services.json` в `android/app/`** — всё как раньше, FCM-уведомления работают;
+  править код не нужно.
+
+Изменены: `android/app/build.gradle.kts` (плагин под условием), `.github/workflows/build-apk.yml`
+(шаг проверки файла), версия интерфейса 6.18 (`APP_VERSION`, `?v=6.18`, service worker
+`syndicate-shell-v16`), `tests/test_db_shared.py`, `tests/test_speed.py`, `VERSION.txt`,
+`02-ANDROID-APK.md`, `04-FCM-CLOSED-APP.md`. `MainActivity.java`, ключ подписи и `versionName`
+(1.5) не менялись. Проверки: `node tests/test_dom.js` (31), `python3 tests/test_leave.py` (25).
+
+
+## Версия интерфейса 6.19 — исправлена иконка создания группы
+
+На некоторых компьютерах браузер показывал квадрат с крестом вместо значка создания группы:
+кнопка использовала символ `＋` (U+FF0B), которого могло не быть в установленном шрифте.
+Теперь в `static/index.html` используется встроенная SVG-иконка группы с плюсом, а в `static/style.css`
+заданы её размеры и цвет. Обновлены версии ресурсов в HTML и service worker (`syndicate-shell-v17`),
+чтобы браузер сбросил старый кэш. Обновить сервер, затем перезагрузить страницу; если значок всё ещё
+старый, сделать жёсткую перезагрузку Ctrl+F5.

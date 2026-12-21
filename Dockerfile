@@ -6,6 +6,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY server.py .
+COPY backup_tools.py .
 COPY static ./static
 
 ENV DB_PATH=/data/messenger.db \
