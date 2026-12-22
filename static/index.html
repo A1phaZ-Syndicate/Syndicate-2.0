@@ -12,7 +12,7 @@
 <meta name="apple-mobile-web-app-title" content="Синдикат">
 <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
 <link rel="icon" href="/static/icons/icon-32.png">
-<link rel="stylesheet" href="/static/style.css?v=6.27">
+<link rel="stylesheet" href="/static/style.css?v=6.28">
 </head>
 <body>
 
@@ -41,7 +41,7 @@
   <aside id="sidebar">
     <header class="side-head">
       <div class="me">
-        <div class="avatar" id="me-avatar" title="Сменить фото профиля" role="button">?</div>
+        <div class="avatar" id="me-avatar" title="Сменить фото профиля" role="button" tabindex="0" aria-label="Сменить фото профиля">?</div>
         <div class="me-text">
           <div id="me-name" class="me-name">…</div>
           <div id="me-status" class="me-status">в сети</div>
@@ -56,6 +56,10 @@
             <path d="m15.5 15.5 5 5"></path>
           </svg>
         </button>
+        <button id="btn-search-all" type="button" title="Поиск по всем чатам" aria-label="Поиск по всем чатам"
+                aria-expanded="false" aria-controls="search-all-panel">🔎</button>
+        <button id="btn-settings" type="button" title="Настройки отображения" aria-label="Настройки отображения"
+                aria-expanded="false" aria-controls="settings-panel">⚙</button>
         <button id="btn-new-group" title="Создать группу" aria-label="Создать группу">
           <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
             <circle cx="8.5" cy="8" r="3"></circle>
@@ -65,7 +69,7 @@
             <path d="M18.3 2.8v5.2M15.7 5.4h5.2"></path>
           </svg>
         </button>
-        <button id="btn-logout" title="Выйти">⌫</button>
+        <button id="btn-logout" type="button" title="Выйти" aria-label="Выйти">⌫</button>
       </div>
     </header>
 
@@ -75,9 +79,37 @@
       </div>
       <div id="people" class="people hidden"></div>
     </div>
+    <div id="search-all-panel" class="people-search-panel search-all-panel hidden" role="search" aria-label="Поиск по всем чатам">
+      <div class="search-wrap">
+        <input id="search-all-input" type="search" autocomplete="off" maxlength="120"
+               placeholder="Слова для поиска по всем чатам" aria-label="Слова для поиска по всем чатам">
+      </div>
+      <div id="search-all-filters" class="search-filters" role="tablist" aria-label="Что искать">
+        <button type="button" class="filter-btn active" data-kind="all" role="tab" aria-selected="true">Все</button>
+        <button type="button" class="filter-btn" data-kind="photo" role="tab" aria-selected="false">Фото</button>
+        <button type="button" class="filter-btn" data-kind="file" role="tab" aria-selected="false">Файлы</button>
+        <button type="button" class="filter-btn" data-kind="link" role="tab" aria-selected="false">Ссылки</button>
+      </div>
+      <div id="search-all-results" class="people search-all-results hidden" role="list" aria-live="polite"></div>
+    </div>
+
+    <div id="settings-panel" class="people-search-panel settings-panel hidden" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+      <div class="settings-head">
+        <div id="settings-title" class="sheet-title">Настройки отображения</div>
+        <button type="button" id="settings-close" class="chip-cancel" aria-label="Закрыть настройки">✕</button>
+      </div>
+      <fieldset class="settings-group">
+        <legend>Размер текста</legend>
+        <label class="settings-opt"><input type="radio" name="text-size" value="normal" checked> Обычный</label>
+        <label class="settings-opt"><input type="radio" name="text-size" value="large"> Крупный</label>
+        <label class="settings-opt"><input type="radio" name="text-size" value="xlarge"> Очень крупный</label>
+      </fieldset>
+      <label class="settings-opt settings-check"><input type="checkbox" id="settings-compact"> Плотный список чатов</label>
+    </div>
+
     <div id="chat-list" class="chat-list"></div>
 
-    <button id="btn-notify" class="notify-bar" title="Уведомления о новых сообщениях">
+    <button id="btn-notify" class="notify-bar" type="button" title="Уведомления о новых сообщениях" aria-label="Уведомления о новых сообщениях">
       <span class="notify-dot"></span>
       <span id="notify-text" class="notify-text">Уведомления выключены</span>
     </button>
@@ -91,7 +123,7 @@
 
     <div id="chat-view" class="chat-view hidden">
       <header class="chat-head">
-        <button id="btn-back" class="back">‹</button>
+        <button id="btn-back" class="back" type="button" aria-label="Назад">‹</button>
         <div class="avatar" id="chat-avatar">?</div>
         <div class="chat-head-text">
           <div id="chat-title" class="chat-title">…</div>
@@ -107,8 +139,8 @@
       </header>
       <button type="button" id="pinned-bar" class="pinned-bar hidden"></button>
 
-      <div id="messages" class="messages"></div>
-      <div id="typing" class="typing-line"></div>
+      <div id="messages" class="messages" role="log" aria-live="polite" aria-label="Сообщения"></div>
+      <div id="typing" class="typing-line" aria-live="polite"></div>
 
       <div class="composer">
         <div id="composer-preview" class="composer-preview hidden"></div>
@@ -117,11 +149,11 @@
           <button type="button" id="attach-file" class="attach-item">📄 Файл</button>
         </div>
         <form id="composer-form">
-          <button type="button" id="composer-photo" class="composer-photo" title="Прикрепить фото или файл">📎</button>
+          <button type="button" id="composer-photo" class="composer-photo" title="Прикрепить фото или файл" aria-label="Прикрепить фото или файл">📎</button>
           <input type="file" id="composer-file" accept="image/*" class="hidden">
           <input type="file" id="composer-anyfile" class="hidden">
           <input id="composer-input" placeholder="Написать сообщение…" autocomplete="off" maxlength="4000">
-          <button type="submit" class="send" title="Отправить">➤</button>
+          <button type="submit" class="send" title="Отправить" aria-label="Отправить">➤</button>
         </form>
       </div>
       <div id="channel-readonly" class="channel-readonly hidden">📢 В канале пишут только администраторы</div>
@@ -129,9 +161,9 @@
   </main>
 </div>
 
-<div id="modal" class="modal hidden">
+<div id="modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title">
   <div class="modal-card">
-    <h2>Новый чат</h2>
+    <h2 id="modal-title">Новый чат</h2>
     <input id="group-title" placeholder="Название группы">
     <div class="modal-sub">Отметь участников <span id="group-count" class="modal-count"></span></div>
     <input id="group-search" class="modal-search" placeholder="Найти по имени или логину" autocomplete="off">
@@ -144,27 +176,27 @@
   </div>
 </div>
 
-<div id="lightbox" class="lightbox hidden">
+<div id="lightbox" class="lightbox hidden" role="dialog" aria-modal="true" aria-label="Фото">
   <img id="lightbox-img" src="" alt="Фото">
   <div id="lightbox-actions" class="lightbox-actions">
-    <button id="lightbox-save" class="lightbox-btn" title="Сохранить фото">⬇ Сохранить</button>
-    <button id="lightbox-forward" class="lightbox-btn" title="Переслать">↪ Переслать</button>
+    <button id="lightbox-save" class="lightbox-btn" type="button" title="Сохранить фото" aria-label="Сохранить фото">⬇ Сохранить</button>
+    <button id="lightbox-forward" class="lightbox-btn" type="button" title="Переслать" aria-label="Переслать">↪ Переслать</button>
   </div>
-  <button id="lightbox-close" class="lightbox-close" title="Закрыть">✕</button>
+  <button id="lightbox-close" class="lightbox-close" type="button" title="Закрыть" aria-label="Закрыть">✕</button>
 </div>
 
-<div id="search-modal" class="modal hidden">
+<div id="search-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="search-modal-title">
   <div class="modal-card search-card">
-    <h2>Поиск по переписке</h2>
+    <h2 id="search-modal-title">Поиск по переписке</h2>
     <input id="message-search" placeholder="Слова для поиска" autocomplete="off" maxlength="120">
     <div id="message-search-results" class="modal-people search-results"></div>
     <div class="modal-actions"><button id="search-close" class="ghost">Закрыть</button></div>
   </div>
 </div>
 
-<div id="forward-modal" class="modal hidden">
+<div id="forward-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="forward-title">
   <div class="modal-card">
-    <h2>Переслать</h2>
+    <h2 id="forward-title">Переслать</h2>
     <div class="modal-sub">Выбери чат</div>
     <div id="forward-list" class="modal-people"></div>
     <div class="modal-actions">
@@ -174,7 +206,7 @@
   </div>
 </div>
 
-<div id="msg-actions" class="sheet hidden">
+<div id="msg-actions" class="sheet hidden" role="dialog" aria-modal="true" aria-label="Действия с сообщением">
   <div class="sheet-card">
     <div class="reaction-picker" aria-label="Быстрые реакции">
       <button type="button" data-act="react" data-emoji="👍">👍</button><button type="button" data-act="react" data-emoji="❤️">❤️</button>
@@ -193,7 +225,7 @@
 </div>
 
 <!-- Удаление сообщения: у себя или у всех (у собеседника). Кнопка «у всех» — только у своих сообщений -->
-<div id="msg-delete" class="sheet hidden">
+<div id="msg-delete" class="sheet hidden" role="dialog" aria-modal="true" aria-label="Удалить сообщение?">
   <div class="sheet-card">
     <div class="sheet-title">Удалить сообщение?</div>
     <div id="msg-delete-sub" class="sheet-sub"></div>
@@ -204,7 +236,7 @@
 </div>
 
 <!-- Действия с чатом: удалить у себя или у обоих (у собеседника) -->
-<div id="chat-actions" class="sheet hidden">
+<div id="chat-actions" class="sheet hidden" role="dialog" aria-modal="true" aria-label="Действия с чатом">
   <div class="sheet-card">
     <div id="chat-actions-title" class="sheet-title">Удалить чат?</div>
     <div class="sheet-sub">У себя — чат исчезнет только у тебя, переписка у собеседника останется.</div>
@@ -218,7 +250,7 @@
 </div>
 
 <!-- «Покинуть чат»: подтверждение. Группа — выйти из участников; личный — убрать у себя. -->
-<div id="leave-chat" class="sheet hidden">
+<div id="leave-chat" class="sheet hidden" role="dialog" aria-modal="true" aria-labelledby="leave-chat-title">
   <div class="sheet-card">
     <div id="leave-chat-title" class="sheet-title">Покинуть чат?</div>
     <div id="leave-chat-sub" class="sheet-sub"></div>
@@ -227,9 +259,9 @@
   </div>
 </div>
 
-<div id="channels-modal" class="modal hidden">
+<div id="channels-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="channels-title">
   <div class="modal-card">
-    <h2>📢 Каналы</h2>
+    <h2 id="channels-title">📢 Каналы</h2>
     <div class="modal-sub">Тематические каналы Синдиката — подпишись, если ещё нет</div>
     <div id="channels-list" class="modal-people"></div>
     <div class="modal-actions">
@@ -238,7 +270,7 @@
   </div>
 </div>
 
-<div id="toast" class="toast hidden"></div>
+<div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
 <div id="install-banner" class="install-banner hidden">
   <div class="install-text">
@@ -246,9 +278,14 @@
     <span id="install-hint">Будет как обычное приложение, с иконкой на экране</span>
   </div>
   <button id="install-go" class="primary">Установить</button>
-  <button id="install-close" class="install-close" title="Скрыть">✕</button>
+  <button id="install-close" class="install-close" type="button" title="Скрыть" aria-label="Скрыть">✕</button>
 </div>
 
-<script src="/static/app.js?v=6.27"></script>
+<script src="/static/js/media.js?v=6.28"></script>
+<script src="/static/js/search.js?v=6.28"></script>
+<script src="/static/js/groups.js?v=6.28"></script>
+<script src="/static/js/settings.js?v=6.28"></script>
+<script src="/static/js/badge.js?v=6.28"></script>
+<script src="/static/app.js?v=6.28"></script>
 </body>
 </html>

@@ -5,9 +5,9 @@ const fs = require('fs');
 const path = require('path');
 
 const ROOT = path.join(__dirname, '..');
-const html = fs.readFileSync(path.join(ROOT, 'static/index.html'), 'utf8')
-  .replace(/<script src="\/static\/app\.js[^"]*"><\/script>/, '');
-const appJs = fs.readFileSync(path.join(ROOT, 'static/app.js'), 'utf8');
+const uiScripts = require('./ui_scripts');
+const html = uiScripts.htmlShell();
+const appJs = uiScripts.scripts();  // модули static/js/*.js, затем app.js — как в index.html
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const bob = { id: 2, username: 'bob', display_name: 'Боб', avatar_color: '#7bc862', online: true, last_seen: 1 };
@@ -61,7 +61,7 @@ function ok(data) { return { ok: true, status: 200, json: async () => data }; }
   {
     const { window, doc } = makeDom(storage);
     window.fetch = () => new Promise(() => {}); // сервер не отвечает
-    window.eval(appJs);
+    uiScripts.run(window);
     await wait(60);
     res.push(['при медленной сети приложение показано сразу', !doc.querySelector('#app').classList.contains('hidden')]);
     res.push(['имя из кеша', doc.querySelector('#me-name').textContent === 'Алиса']);
@@ -77,7 +77,7 @@ function ok(data) { return { ok: true, status: 200, json: async () => data }; }
       if (u.endsWith('/api/chats')) return Promise.resolve(ok([chat(1), chat(2), chat(3)]));
       return Promise.resolve(ok([]));
     };
-    window.eval(appJs);
+    uiScripts.run(window);
     await wait(60);
     res.push(['свежий список с сервера заменил кеш', doc.querySelectorAll('#chat-list .row').length === 3]);
     res.push(['свежий список сохранён', JSON.parse(window.localStorage.getItem('syndicate_chats')).length === 3]);
@@ -94,7 +94,7 @@ function ok(data) { return { ok: true, status: 200, json: async () => data }; }
       if (u.includes('/messages') && u.includes('/api/chats/')) return new Promise((r) => { release = () => r(ok(history)); });
       return Promise.resolve(ok({ ok: true }));
     };
-    window.eval(appJs);
+    uiScripts.run(window);
     await wait(60);
     doc.querySelector('#chat-list .row').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
     await wait(40);
@@ -115,7 +115,7 @@ function ok(data) { return { ok: true, status: 200, json: async () => data }; }
       if (u.includes('/messages') && u.includes('/api/chats/')) return Promise.resolve(ok(history));
       return Promise.resolve(ok({ ok: true }));
     };
-    window.eval(appJs);
+    uiScripts.run(window);
     await wait(60);
     doc.querySelector('#chat-list .row').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
     await wait(60);
@@ -141,7 +141,7 @@ function ok(data) { return { ok: true, status: 200, json: async () => data }; }
       if (u.includes('/messages') && u.includes('/api/chats/')) return Promise.resolve(ok(history));
       return Promise.resolve(ok({ ok: true }));
     };
-    window.eval(appJs);
+    uiScripts.run(window);
     await wait(60);
     doc.querySelector('#chat-list .row').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
     await wait(80);
@@ -165,7 +165,7 @@ function ok(data) { return { ok: true, status: 200, json: async () => data }; }
       if (u.includes('/messages') && u.includes('/api/chats/')) return Promise.resolve(ok(history));
       return Promise.resolve(ok({ ok: true }));
     };
-    window.eval(appJs);
+    uiScripts.run(window);
     await wait(60);
     doc.querySelector('#chat-list .row').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
     await wait(80);
@@ -191,7 +191,7 @@ function ok(data) { return { ok: true, status: 200, json: async () => data }; }
       if (u.includes('/messages') && u.includes('/api/chats/')) return Promise.resolve(ok(withNew));
       return Promise.resolve(ok({ ok: true }));
     };
-    window.eval(appJs);
+    uiScripts.run(window);
     await wait(60);
     doc.querySelector('#chat-list .row').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
     await wait(80);

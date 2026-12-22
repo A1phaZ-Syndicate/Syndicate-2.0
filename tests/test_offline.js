@@ -4,9 +4,9 @@ const fs = require('fs');
 const path = require('path');
 
 const ROOT = path.join(__dirname, '..');
-const html = fs.readFileSync(path.join(ROOT, 'static/index.html'), 'utf8')
-  .replace(/<script src="\/static\/app\.js[^"]*"><\/script>/, '');
-const appJs = fs.readFileSync(path.join(ROOT, 'static/app.js'), 'utf8');
+const uiScripts = require('./ui_scripts');
+const html = uiScripts.htmlShell();
+const appJs = uiScripts.scripts();  // модули static/js/*.js, затем app.js — как в index.html
 
 const me = { id: 1, username: 'alice', display_name: 'Алиса', avatar_color: '#e17076', online: true, last_seen: 1 };
 
@@ -37,7 +37,7 @@ function makeDom() {
       return Promise.resolve({ ok: true, status: 200, json: async () => ({}) });
     };
     window.localStorage.setItem('syndicate_token', 'tok-1');
-    window.eval(appJs);
+    uiScripts.run(window);
     await wait(120);
     res.push(['при обрыве связи токен не стёрт', window.localStorage.getItem('syndicate_token') === 'tok-1']);
     res.push(['показана подсказка «нет связи»', doc.querySelector('#auth-error').textContent.includes('Нет связи')]);
@@ -57,7 +57,7 @@ function makeDom() {
       return Promise.resolve({ ok: true, status: 200, json: async () => ({}) });
     };
     window.localStorage.setItem('syndicate_token', 'tok-2');
-    window.eval(appJs);
+    uiScripts.run(window);
     await wait(150);
     res.push(['на 401 от сервера токен удалён', window.localStorage.getItem('syndicate_token') === null]);
     res.push(['на 401 показан экран входа', !doc.querySelector('#auth-screen').classList.contains('hidden')]);
@@ -71,7 +71,7 @@ function makeDom() {
       if (u.endsWith('/api/login')) return Promise.resolve({ ok: false, status: 401, json: async () => ({ detail: 'Неверный логин или пароль' }) });
       return Promise.resolve({ ok: true, status: 200, json: async () => ({}) });
     };
-    window.eval(appJs);
+    uiScripts.run(window);
     await wait(80);
     doc.querySelector('#auth-username').value = 'alice';
     doc.querySelector('#auth-password').value = 'wrong';
@@ -90,7 +90,7 @@ function makeDom() {
       return Promise.resolve({ ok: true, status: 200, json: async () => ({}) });
     };
     window.localStorage.setItem('syndicate_token', 'tok-4');
-    window.eval(appJs);
+    uiScripts.run(window);
     await wait(150);
     window.dispatchEvent(new window.Event('offline'));
     await wait(80);

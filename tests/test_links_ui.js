@@ -6,9 +6,9 @@ const fs = require('fs');
 const path = require('path');
 
 const ROOT = path.join(__dirname, '..');
-const html = fs.readFileSync(path.join(ROOT, 'static/index.html'), 'utf8')
-  .replace(/<script src="\/static\/app\.js[^"]*"><\/script>/, '');
-const appJs = fs.readFileSync(path.join(ROOT, 'static/app.js'), 'utf8');
+const uiScripts = require('./ui_scripts');
+const html = uiScripts.htmlShell();
+const appJs = uiScripts.scripts();  // модули static/js/*.js, затем app.js — как в index.html
 
 const me = { id: 1, username: 'alice', display_name: 'Алиса', avatar_color: '#e17076', online: true, last_seen: 1 };
 const bob = { id: 2, username: 'bob', display_name: 'Боб', avatar_color: '#7bc862', online: true, last_seen: 1 };
@@ -63,7 +63,7 @@ function boot(android) {
   };
   if (android) window.SyndicateAndroid = android;
   window.localStorage.setItem('syndicate_token', 'testtoken');
-  window.eval(appJs);
+  uiScripts.run(window);
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   const click = (el) => el.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }));
   return { window, doc, calls, wait, click };
@@ -144,7 +144,7 @@ function boot(android) {
     /@JavascriptInterface\s+public void openExternal\(String url\)/.test(java) && java.includes('new Intent(Intent.ACTION_VIEW, Uri.parse(raw))')]);
   const css = fs.readFileSync(path.join(ROOT, 'static/style.css'), 'utf8');
   res.push(['стиль ссылки .msg-link добавлен в оформление', css.includes('.msg-link')]);
-  res.push(['service worker обновлён до новой версии оболочки', fs.readFileSync(path.join(ROOT, 'static/sw.js'), 'utf8').includes('syndicate-shell-v24')]);
+  res.push(['service worker обновлён до новой версии оболочки', fs.readFileSync(path.join(ROOT, 'static/sw.js'), 'utf8').includes('syndicate-shell-v25')]);
 
   const failed = res.filter(([, ok]) => !ok);
   for (const [name, ok] of res) console.log((ok ? 'OK ' : 'FAIL ') + name);

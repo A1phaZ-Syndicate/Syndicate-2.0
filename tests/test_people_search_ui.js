@@ -5,9 +5,9 @@ const fs = require('fs');
 const path = require('path');
 
 const ROOT = path.join(__dirname, '..');
-const html = fs.readFileSync(path.join(ROOT, 'static/index.html'), 'utf8')
-  .replace(/<script src="\/static\/app\.js[^"]*"><\/script>/, '');
-const appJs = fs.readFileSync(path.join(ROOT, 'static/app.js'), 'utf8');
+const uiScripts = require('./ui_scripts');
+const html = uiScripts.htmlShell();
+const appJs = uiScripts.scripts();  // модули static/js/*.js, затем app.js — как в index.html
 const me = { id: 1, username: 'alice', display_name: 'Алиса', avatar_color: '#e17076', online: true, last_seen: 1 };
 const found = [{ id: 2, username: 'max_g', display_name: 'Макс Галюткин', avatar_color: '#7bc862', online: false, last_seen: 10 }];
 const calls = [];
@@ -27,7 +27,7 @@ window.fetch = (url, opts = {}) => {
 };
 window.WebSocket = class { constructor(url) { this.url = url; this.readyState = 1; } send() {} close() { this.readyState = 3; } };
 window.localStorage.setItem('syndicate_token', 'test-token');
-window.eval(appJs);
+uiScripts.run(window);
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const click = (el) => el.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }));
 const outsideTap = (el) => el.dispatchEvent(new window.MouseEvent('pointerdown', { bubbles: true, cancelable: true }));

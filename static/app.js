@@ -3,7 +3,7 @@
   "use strict";
 
   const $ = (sel) => document.querySelector(sel);
-  const APP_VERSION = "6.27";
+  const APP_VERSION = "6.28";
   window.__syndicateVersion = APP_VERSION;
 
   // Страница могла прийти из старого кеша (service worker отдаёт её из кеша) и
@@ -57,7 +57,8 @@
     try {
       for (const k of Object.keys(localStorage)) {
         if (k === K.me || k === K.chats ||
-            k.startsWith("syndicate_msgs_") || k.startsWith("syndicate_pos_")) {
+            k.startsWith("syndicate_msgs_") || k.startsWith("syndicate_pos_") ||
+            k.startsWith("syndicate_draft_") || k.startsWith("syndicate_outbox_")) {
           localStorage.removeItem(k);
         }
       }
@@ -98,92 +99,9 @@
     toastTimer = setTimeout(() => el.classList.add("hidden"), 2600);
   }
 
-  function fmtSize(bytes) {
-    const n = Number(bytes) || 0;
-    if (n < 1024) return n + " Б";
-    if (n < 1024 * 1024) return (n / 1024).toFixed(1).replace(".", ",") + " КБ";
-    return (n / (1024 * 1024)).toFixed(1).replace(".", ",") + " МБ";
-  }
-
-  function mediaExt(mime) {
-    if (mime === "image/png") return ".png";
-    if (mime === "image/webp") return ".webp";
-    if (mime === "image/jpeg") return ".jpg";
-    return "";
-  }
-
-  // Имя, под которым фото/файл ляжет в «Загрузки».
-  function mediaFileName(media) {
-    if (media && media.name) return media.name;
-    const d = new Date();
-    const pad = (x) => String(x).padStart(2, "0");
-    const stamp = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}`;
-    return `photo_${stamp}${mediaExt(media && media.mime)}`;
-  }
-
-  function mediaDownloadUrl(id) {
-    return `/api/media/${encodeURIComponent(id)}?download=1&token=${encodeURIComponent(state.token || "")}`;
-  }
-
-  // «Сохранить»: в браузере — скачиваем blob и отдаём браузеру под настоящим
-  // именем; в Android-приложении — через мост saveFile (системные «Загрузки»).
-  async function saveMedia(media) {
-    if (!media || !media.id) return false;
-    const name = mediaFileName(media);
-    if (androidApp && typeof androidApp.saveFile === "function") {
-      try {
-        // Ссылка абсолютная: системный загрузчик Android не понимает путь «/api/…».
-        const absUrl = new URL(mediaDownloadUrl(media.id), location.href).href;
-        androidApp.saveFile(absUrl, name);
-        toast("Сохраняем в «Загрузки»…");
-        return true;
-      } catch (_) {}
-    }
-    try {
-      const res = await fetch(mediaDownloadUrl(media.id));
-      if (!res.ok) throw new Error(String(res.status));
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = name;
-      a.style.display = "none";
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 8000);
-      toast("Сохранено: " + name);
-      return true;
-    } catch (_) {
-      if (androidApp) toast("Нажми и удерживай фото → «Сохранить изображение»");
-      else toast("Не удалось сохранить");
-      return false;
-    }
-  }
-
-  async function copyText(text) {
-    if (!text) return;
-    try {
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        await navigator.clipboard.writeText(text);
-        toast("Текст скопирован");
-        return;
-      }
-    } catch (_) {}
-    try {
-      const ta = document.createElement("textarea");
-      ta.value = text;
-      ta.style.position = "fixed";
-      ta.style.opacity = "0";
-      document.body.appendChild(ta);
-      ta.select();
-      document.execCommand("copy");
-      ta.remove();
-      toast("Текст скопирован");
-    } catch (_) {
-      toast("Не удалось скопировать");
-    }
-  }
+  /* Вложения (размеры, сохранение, сжатие фото, загрузка файла) — в static/js/media.js.
+     Функции приходят из модуля при установке (см. конец файла). */
+  let fmtSize, saveMedia, copyText, resizePhotoFile, uploadChatFile;
 
   // Короткая подпись сообщения для списка чатов и push («Фото», «Файл: …»).
   function msgPreview(m) {
@@ -323,6 +241,7 @@
     if (state.ws) { try { state.ws.close(); } catch (_) {} state.ws = null; }
     $("#app").classList.add("hidden");
     $("#auth-screen").classList.remove("hidden");
+    if (ctx.badge) ctx.badge.update(0);
   }
 
   $("#btn-logout").addEventListener("click", logout);
@@ -432,6 +351,169 @@
 
   let suppressRowClick = null;
 
+  function unreadTotal() {
+    return state.chats.reduce((n, c) => n + (Number(c.unread) || 0), 0);
+  }
+  function updateUnreadBadge() {
+    if (state.me && ctx.badge) ctx.badge.update(unreadTotal());
+  }
+
+  /* ---- черновики и очередь исходящих (6.28) ----
+     Черновик чата и неотправленные сообщения лежат на устройстве, поэтому переживают перезагрузку.
+     У каждого исходящего свой client_id: сервер по нему не делает дубль, а эхо сообщения
+     склеивается с локальным пузырём. */
+  const DRAFT_PREFIX = "syndicate_draft_";
+  const OUTBOX_PREFIX = "syndicate_outbox_";
+
+  function draftGet(chatId) {
+    try { return localStorage.getItem(DRAFT_PREFIX + chatId) || ""; } catch (_) { return ""; }
+  }
+  function draftSet(chatId, text) {
+    if (!chatId) return;
+    try {
+      if (text) localStorage.setItem(DRAFT_PREFIX + chatId, text);
+      else localStorage.removeItem(DRAFT_PREFIX + chatId);
+    } catch (_) {}
+  }
+
+  function newClientId() {
+    try {
+      if (window.crypto && typeof window.crypto.randomUUID === "function") return window.crypto.randomUUID();
+    } catch (_) {}
+    return "c-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 10);
+  }
+
+  function outboxRead(chatId) {
+    try {
+      const arr = JSON.parse(localStorage.getItem(OUTBOX_PREFIX + chatId) || "[]");
+      return Array.isArray(arr) ? arr : [];
+    } catch (_) { return []; }
+  }
+  function outboxWrite(chatId, entries) {
+    try {
+      if (entries.length) localStorage.setItem(OUTBOX_PREFIX + chatId, JSON.stringify(entries));
+      else localStorage.removeItem(OUTBOX_PREFIX + chatId);
+    } catch (_) {}
+  }
+  function outboxAdd(entry) {
+    const list = outboxRead(entry.chat_id);
+    list.push(entry);
+    outboxWrite(entry.chat_id, list);
+  }
+  function outboxRemove(chatId, clientId) {
+    outboxWrite(chatId, outboxRead(chatId).filter((e) => e.client_id !== clientId));
+  }
+  function outboxPatch(chatId, clientId, patch) {
+    outboxWrite(chatId, outboxRead(chatId).map((e) => e.client_id === clientId ? Object.assign({}, e, patch) : e));
+  }
+
+  const outboxInflight = new Set();
+
+  function outboxNode(clientId) {
+    return Array.from(document.querySelectorAll("#messages .msg.msg-local"))
+      .find((el) => el.dataset.cid === clientId) || null;
+  }
+
+  // Пузырь исходящего, которое ещё в пути (⏳) или не ушло («не отправлено» + «Повторить»).
+  function outboxBubble(entry) {
+    const wrap = document.createElement("div");
+    wrap.className = "msg own msg-local" + (entry.status === "failed" ? " failed" : " pending");
+    wrap.dataset.cid = entry.client_id;
+    wrap.dataset.uid = state.me ? state.me.id : "";
+    const av = document.createElement("div");
+    av.className = "avatar";
+    if (state.me) paintAvatar(av, state.me.avatar_color, state.me.display_name, state.me.avatar);
+    const b = document.createElement("div");
+    b.className = "bubble";
+    let html = "";
+    if (entry.image) html += `<div class="photo"><img src="${esc(entry.image)}" alt="Фото"></div>`;
+    if (entry.text) html += `<span class="text">${esc(entry.text)}</span>`;
+    if (entry.status === "failed") {
+      html += `<div class="local-state"><span class="local-fail">не отправлено</span>` +
+        `<button type="button" class="retry-btn">Повторить</button></div>`;
+    } else {
+      html += `<div class="local-state"><span class="local-wait" title="Отправляется">⏳</span></div>`;
+    }
+    b.innerHTML = html;
+    const retry = b.querySelector(".retry-btn");
+    if (retry) retry.addEventListener("click", (e) => {
+      e.stopPropagation();
+      outboxSend(entry.chat_id, entry.client_id);
+    });
+    wrap.appendChild(av);
+    wrap.appendChild(b);
+    return wrap;
+  }
+
+  function outboxPaint(entry) {
+    if (state.activeId !== entry.chat_id) return;
+    const box = $("#messages");
+    if (!box) return;
+    const old = outboxNode(entry.client_id);
+    const node = outboxBubble(entry);
+    if (old) old.replaceWith(node);
+    else box.appendChild(node);
+    box.scrollTop = box.scrollHeight;
+  }
+
+  function outboxPaintAll(chatId) {
+    if (state.activeId !== chatId) return;
+    const box = $("#messages");
+    if (!box) return;
+    for (const entry of outboxRead(chatId)) {
+      if (outboxNode(entry.client_id)) continue;
+      box.appendChild(outboxBubble(entry));
+    }
+    box.scrollTop = box.scrollHeight;
+  }
+
+  // Отправить (или повторить) одно сообщение из очереди. Повтор идёт с тем же client_id.
+  async function outboxSend(chatId, clientId) {
+    if (!state.token || outboxInflight.has(clientId)) return;
+    const entry = outboxRead(chatId).find((e) => e.client_id === clientId);
+    if (!entry) return;
+    outboxInflight.add(clientId);
+    outboxPatch(chatId, clientId, { status: "pending" });
+    const pending = outboxRead(chatId).find((e) => e.client_id === clientId);
+    if (pending) outboxPaint(pending);
+    try {
+      const body = { text: pending.text || "", client_id: clientId };
+      if (pending.image) { body.image = pending.image; body.width = pending.width || 0; body.height = pending.height || 0; }
+      if (pending.reply_to) body.reply_to = pending.reply_to;
+      const sent = await api(`/api/chats/${chatId}/messages`, { method: "POST", body });
+      outboxRemove(chatId, clientId);
+      const node = outboxNode(clientId);
+      if (node) node.remove();
+      if (sent && sent.id) {
+        const chat = state.chats.find((c) => c.id === chatId);
+        if (chat) chat.last_message = sent;
+        if (state.activeId === chatId) appendMessage(sent);
+        renderChatList();
+      }
+    } catch (err) {
+      outboxPatch(chatId, clientId, { status: "failed" });
+      const failed = outboxRead(chatId).find((e) => e.client_id === clientId);
+      if (failed) outboxPaint(failed);
+    } finally {
+      outboxInflight.delete(clientId);
+    }
+  }
+
+  // Сеть вернулась (открылся сокет / событие online): досылаем всё, что застряло в очереди.
+  function outboxFlush() {
+    if (!state.token || !state.me) return;
+    let chatIds = [];
+    try {
+      chatIds = Object.keys(localStorage)
+        .filter((k) => k.startsWith(OUTBOX_PREFIX))
+        .map((k) => Number(k.slice(OUTBOX_PREFIX.length)))
+        .filter((id) => id > 0);
+    } catch (_) { return; }
+    for (const chatId of chatIds) {
+      for (const entry of outboxRead(chatId)) outboxSend(chatId, entry.client_id);
+    }
+  }
+
   function renderChatList() {
     const list = $("#chat-list");
     const sorted = [...state.chats].sort((a, b) => {
@@ -444,6 +526,7 @@
     if (!sorted.length) {
       list.innerHTML = '<div class="empty-state" style="margin-top:40px;font-size:13px">' +
         "Пока пусто. Найди друга через поиск ↑</div>";
+      updateUnreadBadge();
       return;
     }
     for (const chat of sorted) {
@@ -451,6 +534,10 @@
       row.className = "row" + (chat.id === state.activeId ? " active" : "") +
         (chat.unread ? " unread" : "") + (chat.pinned ? " pinned" : "") +
         (chat.muted ? " muted" : "");
+      row.dataset.chatId = String(chat.id);
+      row.setAttribute("role", "button");
+      row.setAttribute("tabindex", "0");
+      if (chat.id === state.activeId) row.setAttribute("aria-current", "true");
       const last = chat.last_message;
       const title = chat.type === "direct"
         ? (otherMember(chat)?.display_name || "Чат")
@@ -506,8 +593,13 @@
         if (suppressRowClick === chat.id) { suppressRowClick = null; return; }
         openChat(chat.id);
       });
+      row.addEventListener("keydown", (e) => {
+        if (e.target !== row) return;
+        if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openChat(chat.id); }
+      });
       list.appendChild(row);
     }
+    updateUnreadBadge();
   }
 
   let searchTimer = null;
@@ -613,6 +705,8 @@
     for (const p of people) {
       const row = document.createElement("div");
       row.className = "row";
+      row.setAttribute("role", "button");
+      row.setAttribute("tabindex", "0");
       row.innerHTML = `
         <div class="avatar-wrap">
           ${avatarTag(p)}
@@ -622,11 +716,16 @@
           <div class="row-top"><div class="row-title">${esc(p.display_name)}</div></div>
           <div class="row-sub">@${esc(p.username)}${p.online ? " · в сети" : ""}</div>
         </div>`;
-      row.addEventListener("click", async () => {
+      const openPerson = async () => {
         const chat = await api("/api/chats/direct/" + p.id, { method: "POST" });
         upsertChat(chat);
         closePeopleSearch();
         openChat(chat.id);
+      };
+      row.addEventListener("click", openPerson);
+      row.addEventListener("keydown", (e) => {
+        if (e.target !== row) return;
+        if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openPerson(); }
       });
       box.appendChild(row);
     }
@@ -662,6 +761,8 @@
     state.pendingFile = null;
     $("#attach-menu")?.classList.add("hidden");
     paintComposerPreview();
+    const draftInput = $("#composer-input");
+    if (draftInput) draftInput.value = draftGet(chatId);
 
     const box = $("#messages");
     const cached = cacheGet(K.msgs(chatId));
@@ -687,6 +788,7 @@
       if (seq === state.openSeq && !(Array.isArray(cached) && cached.length)) {
         box.innerHTML = '<div class="empty-state" style="font-size:13px;margin-top:24px">Нет связи с сервером</div>';
       }
+      outboxPaintAll(chatId);
       return;
     }
     if (seq !== state.openSeq) return; // пока ждали, открыли другой чат
@@ -701,6 +803,7 @@
       renderMessages(messages, { position: keep });
       pinScroll(chatId, keep);
     }
+    outboxPaintAll(chatId);
     cacheSet(K.msgs(chatId), messages);
     renderPinnedBar(chat);
     markRead(chatId, messages.length ? messages[messages.length - 1].id : 0);
@@ -1171,6 +1274,13 @@
     } catch (ex) { toast(ex.message, "error"); }
   }
 
+  // Открыть чат и перейти к сообщению (результат общего поиска): вокруг него грузим 60 сообщений.
+  async function openChatAt(chatId, messageId) {
+    await openChat(chatId);
+    if (state.activeId !== chatId) return;
+    await loadMessageContext(chatId, messageId);
+  }
+
   function openMessageSearch() {
     if (!state.activeId) return;
     $("#search-modal").classList.remove("hidden");
@@ -1204,76 +1314,6 @@
       } catch (ex) { results.textContent = ex.message; }
     }, 250);
   });
-
-  async function manageGroup() {
-    const chat = state.chats.find((c) => c.id === state.activeId);
-    if (!chat || chat.type !== "group") return;
-    const admin = chat.created_by === state.me.id || chat.my_role === "admin";
-    const actions = admin ? "1 — переименовать\n2 — добавить участника\n3 — удалить участника\n4 — права администратора\n5 — выбрать/сменить аватар\n6 — убрать аватар\n7 — ссылка-приглашение\n8 — отозвать ссылку-приглашение" : "1 — список участников";
-    const choice = window.prompt(`Группа «${chat.title}»\nУчастники: ${chat.members.map((m) => m.display_name + (m.role === "admin" ? " (админ)" : "")).join(", ")}\n\n${actions}`);
-    if (choice === null) return;
-    try {
-      if (!admin) return;
-      if (choice.trim() === "7") {
-        const inv = await api(`/api/chats/${chat.id}/invite`, { method: "POST" });
-        const link = `${location.origin}/?invite=${encodeURIComponent(inv.code)}`;
-        let copied = false;
-        try {
-          if (navigator.clipboard && navigator.clipboard.writeText) {
-            await navigator.clipboard.writeText(link);
-            copied = true;
-          }
-        } catch (_) {}
-        window.prompt(copied
-          ? "Ссылка-приглашение скопирована. Вступить по ней может любой зарегистрированный:"
-          : "Ссылка-приглашение в группу:", link);
-        return;
-      } else if (choice.trim() === "8") {
-        if (!window.confirm("Отозвать ссылку-приглашение? Старые ссылки перестанут работать.")) return;
-        await api(`/api/chats/${chat.id}/invite`, { method: "DELETE" });
-        toast("Ссылка-приглашение отозвана");
-        return;
-      } else if (choice.trim() === "5") {
-        groupAvatarInput.dataset.chatId = String(chat.id);
-        groupAvatarInput.click();
-        return;
-      } else if (choice.trim() === "6") {
-        if (!chat.avatar) { toast("У группы пока нет аватара"); return; }
-        if (window.confirm("Убрать аватар группы?")) {
-          await api(`/api/chats/${chat.id}/avatar`, { method:"DELETE" });
-          await reloadChats();
-          const fresh = state.chats.find((c) => c.id === chat.id);
-          if (fresh) openChat(fresh.id);
-        }
-        return;
-      } else if (choice.trim() === "1") {
-        const title = window.prompt("Новое название группы:", chat.title);
-        if (title && title.trim()) await api(`/api/chats/${chat.id}`, { method:"PUT", body:{title:title.trim()} });
-      } else if (choice.trim() === "2") {
-        const q = window.prompt("Имя или логин участника для поиска:"); if (!q) return;
-        const people = await api(`/api/users?q=${encodeURIComponent(q)}&limit=20`);
-        if (!people.length) { toast("Пользователи не найдены"); return; }
-        const list = people.map((p,i) => `${i+1}. ${p.display_name} (@${p.username})${chat.members.some(m=>m.id===p.id)?" — уже в группе":""}`).join("\n");
-        const n = Number(window.prompt(`${list}\nНомер участника:`)); const person=people[n-1];
-        if (person && !chat.members.some(m=>m.id===person.id)) await api(`/api/chats/${chat.id}/members`,{method:"POST",body:{user_id:person.id}});
-      } else if (choice.trim() === "3" || choice.trim() === "4") {
-        const eligible = chat.members.filter(m => m.id !== chat.created_by);
-        if (!eligible.length) { toast("Других участников нет"); return; }
-        const list = eligible.map((m,i)=>`${i+1}. ${m.display_name} (${m.role||"member"})`).join("\n");
-        const n=Number(window.prompt(`${list}\nНомер участника:`)); const person=eligible[n-1]; if(!person)return;
-        if (choice.trim() === "3") {
-          if(window.confirm(`Удалить ${person.display_name} из группы?`)) await api(`/api/chats/${chat.id}/members/${person.id}`,{method:"DELETE"});
-        } else {
-          const role=person.role === "admin" ? "member" : "admin";
-          if(window.confirm(`${role === "admin" ? "Назначить администратором" : "Снять права администратора у"} ${person.display_name}?`))
-            await api(`/api/chats/${chat.id}/members/${person.id}`,{method:"PUT",body:{role}});
-        }
-      }
-      await reloadChats();
-      const fresh=state.chats.find(c=>c.id===chat.id); if(fresh) openChat(fresh.id);
-    } catch(ex) { toast(ex.message,"error"); }
-  }
-  $("#btn-group-manage")?.addEventListener("click", manageGroup);
 
   /* ---- каталог тематических каналов: 📢 в шапке ---- */
 
@@ -1638,8 +1678,6 @@
     closeLightbox();
     if (m) openForward(m);
   });
-  document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeLightbox(); });
-
   function paintComposerPreview() {
     const box = $("#composer-preview");
     if (!box) return;
@@ -1675,35 +1713,6 @@
     if (btn.dataset.cancel === "file") state.pendingFile = null;
     paintComposerPreview();
   });
-
-  function resizePhotoFile(file, maxSide = 1600, quality = 0.82) {
-    return new Promise((resolve, reject) => {
-      const blobUrl = URL.createObjectURL(file);
-      const img = new Image();
-      img.onload = () => {
-        try {
-          let w = img.naturalWidth, h = img.naturalHeight;
-          const k = Math.min(1, maxSide / Math.max(w, h));
-          w = Math.max(1, Math.round(w * k));
-          h = Math.max(1, Math.round(h * k));
-          const canvas = document.createElement("canvas");
-          canvas.width = w;
-          canvas.height = h;
-          canvas.getContext("2d").drawImage(img, 0, 0, w, h);
-          URL.revokeObjectURL(blobUrl);
-          resolve({ dataUrl: canvas.toDataURL("image/jpeg", quality), width: w, height: h });
-        } catch (err) {
-          URL.revokeObjectURL(blobUrl);
-          reject(err);
-        }
-      };
-      img.onerror = () => {
-        URL.revokeObjectURL(blobUrl);
-        reject(new Error("Не удалось прочитать картинку"));
-      };
-      img.src = blobUrl;
-    });
-  }
 
   const MAX_FILE_MB = 20;
 
@@ -1752,22 +1761,6 @@
     paintComposerPreview();
   });
 
-  // Загрузка файла: тело запроса — сам файл, без base64 (20 МБ = 20 МБ).
-  async function uploadChatFile(chatId, blob, params) {
-    const res = await fetch(`/api/chats/${chatId}/files?${params.toString()}`, {
-      method: "POST",
-      headers: {
-        Authorization: "Bearer " + (state.token || ""),
-        "Content-Type": "application/octet-stream",
-      },
-      body: blob,
-    });
-    const data = await res.json().catch(() => null);
-    if (res.status === 401) { logout(); throw new Error("Сессия истекла, войди заново"); }
-    if (!res.ok) throw new Error((data && data.detail) || "Файл не отправился");
-    return data;
-  }
-
   $("#composer-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const input = $("#composer-input");
@@ -1782,42 +1775,47 @@
     state.replyTo = null;
     paintComposerPreview();
     const chatId = state.activeId;
-    try {
-      let sent;
-      if (file) {
-        const params = new URLSearchParams({ name: file.name, text });
+    draftSet(chatId, "");
+    if (file) {
+      // Файл шлём сразу (в очереди на устройстве его не сохранить): при сбое вернём текст в поле.
+      try {
+        const params = new URLSearchParams({ name: file.name, text, client_id: newClientId() });
         if (reply) params.set("reply_to", String(reply.id));
-        sent = await uploadChatFile(chatId, file.file, params);
-      } else {
-        const body = { text };
-        if (image) {
-          body.image = image.dataUrl;
-          body.width = image.width;
-          body.height = image.height;
+        const sent = await uploadChatFile(chatId, file.file, params);
+        if (sent && sent.id && state.activeId === chatId && appendMessage(sent)) {
+          const chat = state.chats.find((c) => c.id === chatId);
+          if (chat) chat.last_message = sent;
+          renderChatList();
         }
-        if (reply) body.reply_to = reply.id;
-        sent = await api(`/api/chats/${chatId}/messages`, { method: "POST", body });
+      } catch (err) {
+        input.value = text;
+        state.pendingFile = file;
+        if (reply) state.replyTo = reply;
+        paintComposerPreview();
+        toast(err.message || "Файл не отправился");
+        console.error(err);
       }
-      // Не ждём, пока сообщение вернётся эхом по WebSocket (на умершем сокете —
-      // никогда): показываем сразу по ответу сервера. Если эхо уже успело прийти,
-      // appendMessage увидит дубликат и ничего не добавит.
-      if (sent && sent.id && state.activeId === chatId && appendMessage(sent)) {
-        const chat = state.chats.find((c) => c.id === chatId);
-        if (chat) chat.last_message = sent;
-        renderChatList();
-      }
-    } catch (err) {
-      input.value = text;
-      if (image) state.pendingImage = image;
-      if (file) state.pendingFile = file;
-      if (reply) state.replyTo = reply;
-      paintComposerPreview();
-      toast(err.message || "Сообщение не отправилось");
-      console.error(err);
+      return;
     }
+    // Текст и фото — в очередь исходящих: пузырь появляется сразу, при сбое — «не отправлено» + «Повторить».
+    const entry = {
+      client_id: newClientId(),
+      chat_id: chatId,
+      text,
+      image: image ? image.dataUrl : null,
+      width: image ? image.width : 0,
+      height: image ? image.height : 0,
+      reply_to: reply ? reply.id : null,
+      created_at: Math.floor(Date.now() / 1000),
+      status: "pending",
+    };
+    outboxAdd(entry);
+    outboxPaint(entry);
+    outboxSend(chatId, entry.client_id);
   });
 
   $("#composer-input").addEventListener("input", () => {
+    if (state.activeId) draftSet(state.activeId, $("#composer-input").value);
     if (!state.activeId || !state.ws || state.ws.readyState !== 1) return;
     const now = Date.now();
     if (now - state.lastTypingSent < 1800) return;
@@ -1839,6 +1837,14 @@
     try {
       await api(`/api/chats/${chatId}/read`, { method: "POST", body: { last_read_id: lastId } });
       if (chat) { chat.unread = 0; chat.last_read_id = lastId; }
+      // Прочитали — сразу гасим бейдж строки и общий счётчик (иконка, заголовок вкладки).
+      const row = document.querySelector(`#chat-list .row[data-chat-id="${chatId}"]`);
+      if (row) {
+        row.classList.remove("unread");
+        const badge = row.querySelector(".badge");
+        if (badge) badge.remove();
+      }
+      updateUnreadBadge();
     } catch (_) {}
   }
 
@@ -1862,6 +1868,7 @@
       try { ws.send(JSON.stringify({ type: "ping" })); } catch (_) {}
       // Пока соединения не было, сообщения могли прийти — догружаем список и открытый чат.
       resync();
+      outboxFlush();
     };
     ws.onmessage = (event) => {
       wsLastSeen = Date.now();
@@ -1940,6 +1947,11 @@
   function handleEvent(data) {
     if (data.type === "message") {
       const msg = data.message;
+      if (msg && msg.client_id && state.me && msg.user_id === state.me.id) {
+        outboxRemove(msg.chat_id, msg.client_id);
+        const local = outboxNode(msg.client_id);
+        if (local) local.remove();
+      }
       const chat = state.chats.find((c) => c.id === msg.chat_id);
       const isActive = state.activeId === msg.chat_id;
       if (msg.user_id !== state.me.id) {
@@ -2046,29 +2058,6 @@
 
   /* Фото профиля. Клик по своему аватару открывает выбор файла, картинка
      обрезается в квадрат 256×256 и уходит на сервер. */
-  const groupAvatarInput = document.createElement("input");
-  groupAvatarInput.type = "file";
-  groupAvatarInput.accept = "image/*";
-  groupAvatarInput.style.display = "none";
-  document.body.appendChild(groupAvatarInput);
-  groupAvatarInput.addEventListener("change", async () => {
-    const file = groupAvatarInput.files && groupAvatarInput.files[0];
-    const chatId = Number(groupAvatarInput.dataset.chatId);
-    groupAvatarInput.value = "";
-    delete groupAvatarInput.dataset.chatId;
-    if (!file || !chatId) return;
-    try {
-      const image = await resizeAvatarFile(file);
-      await api(`/api/chats/${chatId}/avatar`, { method:"POST", body:{image} });
-      await reloadChats();
-      const fresh = state.chats.find((c) => c.id === chatId);
-      if (fresh) openChat(fresh.id);
-      toast("Аватар группы обновлён");
-    } catch (err) {
-      toast(err.message || "Не удалось загрузить аватар группы", "error");
-    }
-  });
-
   const avatarInput = document.createElement("input");
   avatarInput.type = "file";
   avatarInput.accept = "image/*";
@@ -2143,115 +2132,6 @@
     clearTimeout(state.typingTimers.get(chatId));
     state.typingTimers.delete(chatId);
   }
-
-  let selectedMembers = new Set();
-  let groupPeople = [];
-
-  function paintGroupCount() {
-    const el = $("#group-count");
-    if (el) el.textContent = selectedMembers.size ? "· выбрано: " + selectedMembers.size : "";
-  }
-
-  // Список участников в окне группы: поиск по имени/логину и отметка галочкой.
-  function renderGroupPeople() {
-    const box = $("#modal-people");
-    if (!box) return;
-    const q = (($("#group-search")?.value) || "").trim().toLowerCase().replace(/ё/g, "е");
-    box.innerHTML = "";
-    const matches = groupPeople.filter((p) => {
-      if (!q) return true;
-      const hay = ((p.display_name || "") + " " + (p.username || "")).toLowerCase().replace(/ё/g, "е");
-      return hay.includes(q);
-    });
-    if (!matches.length) {
-      box.innerHTML = '<div class="empty-state" style="font-size:13px">' +
-        (q ? "Никого не нашли" : "Других пользователей пока нет") + "</div>";
-      return;
-    }
-    for (const p of matches) {
-      const row = document.createElement("label");
-      row.className = "row" + (selectedMembers.has(p.id) ? " selected" : "");
-      const cb = document.createElement("input");
-      cb.type = "checkbox";
-      cb.className = "pick";
-      cb.value = String(p.id);
-      cb.checked = selectedMembers.has(p.id);
-      const onToggle = () => {
-        if (cb.checked) selectedMembers.add(p.id); else selectedMembers.delete(p.id);
-        row.classList.toggle("selected", cb.checked);
-        paintGroupCount();
-      };
-      cb.addEventListener("change", onToggle);
-      row.addEventListener("click", (e) => {
-        // клик по строке (не по самой галочке) тоже отмечает участника
-        if (e.target === cb) return;
-        e.preventDefault();
-        cb.checked = !cb.checked;
-        onToggle();
-      });
-      row.appendChild(cb);
-      const tmp = document.createElement("div");
-      tmp.innerHTML = avatarTag(p);
-      if (tmp.firstElementChild) row.appendChild(tmp.firstElementChild);
-      const body = document.createElement("div");
-      body.className = "row-body";
-      const top = document.createElement("div");
-      top.className = "row-top";
-      const title = document.createElement("div");
-      title.className = "row-title";
-      title.textContent = p.display_name;
-      top.appendChild(title);
-      const sub = document.createElement("div");
-      sub.className = "row-sub";
-      sub.textContent = "@" + p.username;
-      body.appendChild(top);
-      body.appendChild(sub);
-      row.appendChild(body);
-      box.appendChild(row);
-    }
-  }
-
-  $("#btn-new-group").addEventListener("click", async () => {
-    selectedMembers = new Set();
-    groupPeople = [];
-    $("#group-title").value = "";
-    if ($("#group-search")) $("#group-search").value = "";
-    $("#modal-error").textContent = "";
-    paintGroupCount();
-    $("#modal").classList.remove("hidden");
-    const box = $("#modal-people");
-    box.innerHTML = '<div class="empty-state" style="font-size:13px">Загружаем…</div>';
-    try {
-      groupPeople = await api("/api/users?q=");
-    } catch (_) { groupPeople = []; }
-    if (!$("#modal").classList.contains("hidden")) renderGroupPeople();
-  });
-
-  $("#group-search")?.addEventListener("input", renderGroupPeople);
-
-  $("#modal-cancel").addEventListener("click", () => $("#modal").classList.add("hidden"));
-  $("#modal").addEventListener("click", (e) => {
-    if (e.target.id === "modal") $("#modal").classList.add("hidden");
-  });
-
-  $("#modal-create").addEventListener("click", async () => {
-    const title = $("#group-title").value.trim();
-    const err = $("#modal-error");
-    if (!title) { err.textContent = "Введи название группы"; return; }
-    if (!selectedMembers.size) { err.textContent = "Отметь хотя бы одного участника"; return; }
-    try {
-      const chat = await api("/api/chats/group", {
-        method: "POST",
-        body: { title, member_ids: [...selectedMembers] },
-      });
-      upsertChat(chat);
-      $("#modal").classList.add("hidden");
-      renderChatList();
-      openChat(chat.id);
-    } catch (ex) {
-      err.textContent = ex.message;
-    }
-  });
 
   /* ---- пересылка сообщений: фото, файлы, текст ---- */
 
@@ -2649,8 +2529,14 @@
   // Системная кнопка «Назад» Android: MainActivity.onBackPressed() спрашивает у страницы
   // window.syndicateBack(). Закрываем по одному верхнее окно (фото → меню → окна → чат),
   // а когда закрывать нечего — возвращаем false, и оболочка сворачивает приложение.
-  window.syndicateBack = function () {
+  function closeTopLayer(includeChat) {
     const shown = (sel) => { const el = $(sel); return !!el && !el.classList.contains("hidden"); };
+    const runMod = (at) => backHandlers.slice().sort((a, b) => a.at - b.at)
+      .some((h) => h.at === at && h.run());
+    if (runMod(10)) return true;                                       // поиск по всем чатам
+    if (shown("#search-modal")) { $("#search-modal").classList.add("hidden"); return true; }
+    if (shown("#people-search-panel")) { closePeopleSearch(); return true; }
+    if (runMod(30)) return true;                                       // настройки отображения
     if (shown("#lightbox")) { closeLightbox(); return true; }
     if (shown("#msg-actions")) { closeMessageActions(); return true; }
     if (shown("#msg-delete")) { closeDeleteMessage(); return true; }
@@ -2658,9 +2544,41 @@
     if (shown("#chat-actions")) { closeChatActions(); return true; }
     if (shown("#forward-modal")) { $("#forward-modal").classList.add("hidden"); return true; }
     if (shown("#modal")) { $("#modal").classList.add("hidden"); return true; }
+    if (shown("#channels-modal")) { $("#channels-modal").classList.add("hidden"); return true; }
     if (shown("#attach-menu")) { $("#attach-menu").classList.add("hidden"); return true; }
-    return closeChat(); // false — чат не открыт, предыдущего окна нет
-  };
+    return includeChat ? closeChat() : false; // «Назад» в конце закрывает чат, Escape — нет
+  }
+  window.syndicateBack = function () { return closeTopLayer(true); };
+
+  // Верхнее (последнее открытое) окно — чтобы Tab не выпускал из него фокус.
+  function topDialog() {
+    const order = ["#search-all-panel", "#settings-panel", "#search-modal", "#forward-modal",
+                   "#modal", "#channels-modal", "#msg-actions", "#msg-delete", "#chat-actions", "#leave-chat"];
+    for (const sel of order) {
+      const el = $(sel);
+      if (el && !el.classList.contains("hidden")) return el;
+    }
+    return null;
+  }
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      if (e.defaultPrevented) return;
+      if (closeTopLayer(false)) e.preventDefault();
+      return;
+    }
+    if (e.key !== "Tab") return;
+    const dialog = topDialog();
+    if (!dialog) return;
+    const items = Array.from(dialog.querySelectorAll(
+      'a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])'))
+      .filter((el) => !el.closest(".hidden"));
+    if (!items.length) return;
+    const first = items[0], last = items[items.length - 1];
+    if (!dialog.contains(document.activeElement)) { e.preventDefault(); first.focus(); return; }
+    if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+    else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+  });
 
   // Ссылки в сообщениях: в браузере открываются новой вкладкой (target="_blank" у <a>),
   // в Android-приложении — в браузере по умолчанию через мост SyndicateAndroid.openExternal.
@@ -2681,9 +2599,34 @@
     if (a) openMessageLink(e, a);
   });
 
+  /* ---- модули 6.28: static/js/*.js подключаются в index.html перед app.js.
+     Каждый модуль регистрируется в window.SynModules и получает общий контекст. ---- */
+  const backHandlers = [];
+  const ctx = {
+    $, state, api, toast, esc, initials, avatarTag, paintAvatar, otherMember, otherMembers,
+    chatSubtitle, msgPreview, fmtTime, dayLabel, listTime, plural,
+    openChat, openChatAt, loadMessageContext, jumpToMessage, openForward,
+    reloadChats, upsertChat, renderChatList, renderMessages, appendMessage, saveScroll,
+    showEmptyPane, closeChat, logout, resizeAvatarFile,
+    getAndroidApp: () => window.SyndicateAndroid || null,
+    backHandlers, cacheGet, cacheSet, K,
+  };
+  for (const mod of (window.SynModules || [])) {
+    try { mod.install(ctx); } catch (err) { console.error("Модуль " + mod.name + " не запустился:", err); }
+  }
+  // Вложения живут в static/js/media.js и приходят из модуля.
+  if (ctx.media) {
+    fmtSize = ctx.media.fmtSize;
+    saveMedia = ctx.media.saveMedia;
+    copyText = ctx.media.copyText;
+    resizePhotoFile = ctx.media.resizePhotoFile;
+    uploadChatFile = ctx.media.uploadChatFile;
+  }
+
   window.addEventListener("online", () => {
     if (state.token) bootWithRetry();
     resumeSocket();
+    outboxFlush();
   });
 
   if (state.token) {

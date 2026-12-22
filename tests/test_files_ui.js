@@ -6,9 +6,9 @@ const fs = require('fs');
 const path = require('path');
 
 const ROOT = path.join(__dirname, '..');
-const html = fs.readFileSync(path.join(ROOT, 'static/index.html'), 'utf8')
-  .replace(/<script src="\/static\/app\.js[^"]*"><\/script>/, '');
-const appJs = fs.readFileSync(path.join(ROOT, 'static/app.js'), 'utf8');
+const uiScripts = require('./ui_scripts');
+const html = uiScripts.htmlShell();
+const appJs = uiScripts.scripts();  // модули static/js/*.js, затем app.js — как в index.html
 const css = fs.readFileSync(path.join(ROOT, 'static/style.css'), 'utf8');
 
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -101,7 +101,7 @@ function makeEnv(options = {}) {
     close() { this.readyState = 3; }
   };
   window.localStorage.setItem('syndicate_token', 'testtoken');
-  window.eval(appJs);
+  uiScripts.run(window);
   const doc = window.document;
   const click = (el) => el.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }));
   const dblclick = (el) => el.dispatchEvent(new window.MouseEvent('dblclick', { bubbles: true }));

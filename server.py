@@ -206,7 +206,8 @@ CREATE TABLE IF NOT EXISTS messages (
     created_at INTEGER NOT NULL,
     reply_to   INTEGER,
     media_id   TEXT,
-    forward_from TEXT
+    forward_from TEXT,
+    client_id  TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_messages_chat ON messages(chat_id, id);
 CREATE INDEX IF NOT EXISTS idx_members_user ON chat_members(user_id);
@@ -350,6 +351,12 @@ def init_db() -> None:
             conn.execute("ALTER TABLE messages ADD COLUMN forward_from TEXT")
         if "edited_at" not in mcols:
             conn.execute("ALTER TABLE messages ADD COLUMN edited_at INTEGER")
+        if "client_id" not in mcols:
+            conn.execute("ALTER TABLE messages ADD COLUMN client_id TEXT")
+        # Повтор отправки с тем же client_id не создаёт дубль: одна строка на (чат, client_id).
+        conn.execute("DROP INDEX IF EXISTS idx_messages_client")  # старый, не по пользователю
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_client_user "
+                     "ON messages(chat_id, user_id, client_id) WHERE client_id IS NOT NULL")
         # имя файла (у старых фото его нет — фото называем сами при сохранении)
         dcols = {r["name"] for r in conn.execute("PRAGMA table_info(media)").fetchall()}
         if "name" not in dcols:
@@ -835,6 +842,8 @@ class MessageIn(BaseModel):
     image: Optional[str] = Field(default=None, max_length=8_000_000)
     width: int = Field(default=0, ge=0, le=20000)
     height: int = Field(default=0, ge=0, le=20000)
+    # Номер попытки клиента: повтор отправки с тем же client_id не создаёт дубль.
+    client_id: Optional[str] = Field(default=None, max_length=64)
 
 
 class GroupIn(BaseModel):
@@ -1049,6 +1058,7 @@ def message_public(row: sqlite3.Row, reply: Optional[dict] = None,
         "media": media,
         "forward_from": row["forward_from"] if "forward_from" in row.keys() else None,
         "edited_at": row["edited_at"] if "edited_at" in row.keys() else None,
+        "client_id": row["client_id"] if "client_id" in row.keys() else None,
     }
 
 
@@ -2161,6 +2171,14 @@ async def post_message(chat_id: int, data: MessageIn, user=Depends(current_user)
             raise HTTPException(403, "\u041d\u0435\u0442 \u0434\u043e\u0441\u0442\u0443\u043f\u0430 \u043a \u044d\u0442\u043e\u043c\u0443 \u0447\u0430\u0442\u0443")
         if _channel_write_forbidden(conn, chat_id, member["role"]):
             raise HTTPException(403, "В канале пишут только администраторы")
+        client_id = (data.client_id or "").strip()[:64] or None
+        if client_id:
+            # \u042d\u0442\u043e \u043f\u043e\u0432\u0442\u043e\u0440 \u043e\u0442\u043f\u0440\u0430\u0432\u043a\u0438 (\u0441\u0435\u0442\u044c \u043e\u0431\u043e\u0440\u0432\u0430\u043b\u0430\u0441\u044c \u043f\u043e\u0441\u043b\u0435 \u0437\u0430\u043f\u0438\u0441\u0438): \u043e\u0442\u0434\u0430\u0451\u043c \u0443\u0436\u0435 \u0441\u043e\u0437\u0434\u0430\u043d\u043d\u043e\u0435, \u043d\u0435 \u0434\u0443\u0431\u043b\u0438\u0440\u0443\u0435\u043c.
+            same = conn.execute(
+                "SELECT id FROM messages WHERE chat_id = ? AND client_id = ? AND user_id = ?",
+                (chat_id, client_id, user["id"])).fetchone()
+            if same is not None:
+                return _message_payload(conn, same["id"])
         if data.reply_to:
             target = conn.execute("SELECT id, chat_id FROM messages WHERE id = ?",
                                   (data.reply_to,)).fetchone()
@@ -2178,10 +2196,20 @@ async def post_message(chat_id: int, data: MessageIn, user=Depends(current_user)
                 "INSERT INTO media (id, chat_id, user_id, mime, width, height, size, created_at) "
                 "VALUES (?,?,?,?,?,?,?,?)",
                 (media_id, chat_id, user["id"], mime, data.width, data.height, len(blob), now))
-        cur = conn.execute(
-            "INSERT INTO messages (chat_id, user_id, text, created_at, reply_to, media_id) "
-            "VALUES (?,?,?,?,?,?)",
-            (chat_id, user["id"], text, now, data.reply_to, media_id))
+        try:
+            cur = conn.execute(
+                "INSERT INTO messages (chat_id, user_id, text, created_at, reply_to, media_id, client_id) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (chat_id, user["id"], text, now, data.reply_to, media_id, client_id))
+        except sqlite3.IntegrityError:
+            # \u0414\u0432\u0435 \u043e\u0434\u0438\u043d\u0430\u043a\u043e\u0432\u044b\u0435 \u043e\u0442\u043f\u0440\u0430\u0432\u043a\u0438 \u043e\u0434\u043d\u043e\u0432\u0440\u0435\u043c\u0435\u043d\u043d\u043e: \u0432\u0442\u043e\u0440\u0443\u044e \u0443\u043f\u0435\u0440\u043b\u0430 \u0443\u043d\u0438\u043a\u0430\u043b\u044c\u043d\u043e\u0441\u0442\u044c (\u0447\u0430\u0442, client_id).
+            conn.rollback()
+            same = conn.execute(
+                "SELECT id FROM messages WHERE chat_id = ? AND client_id = ? AND user_id = ?",
+                (chat_id, client_id, user["id"])).fetchone() if client_id else None
+            if same is None:
+                raise HTTPException(409, "\u0421\u043e\u043e\u0431\u0449\u0435\u043d\u0438\u0435 \u0443\u0436\u0435 \u043e\u0442\u043f\u0440\u0430\u0432\u043b\u0435\u043d\u043e")
+            return _message_payload(conn, same["id"])
         msg_id = cur.lastrowid
         payload = _message_payload(conn, msg_id)
         conn.execute("UPDATE chat_members SET last_read_id = ? WHERE chat_id = ? AND user_id = ?",
@@ -2203,7 +2231,8 @@ def _clean_file_name(name: str) -> str:
 
 @app.post("/api/chats/{chat_id}/files")
 async def upload_file(chat_id: int, request: Request, name: str = "", text: str = "",
-                      reply_to: Optional[int] = None, user=Depends(current_user)):
+                      reply_to: Optional[int] = None, client_id: str = "",
+                      user=Depends(current_user)):
     """Прислать файл (документ, архив, видео…) — тело запроса и есть файл.
 
     Содержимое едет как есть, без base64: 20 МБ файла — это 20 МБ, а не 27 МБ
@@ -2230,6 +2259,13 @@ async def upload_file(chat_id: int, request: Request, name: str = "", text: str 
             raise HTTPException(403, "\u041d\u0435\u0442 \u0434\u043e\u0441\u0442\u0443\u043f\u0430 \u043a \u044d\u0442\u043e\u043c\u0443 \u0447\u0430\u0442\u0443")
         if _channel_write_forbidden(conn, chat_id, member["role"]):
             raise HTTPException(403, "В канале пишут только администраторы")
+        fcid = (client_id or "").strip()[:64] or None
+        if fcid:
+            same = conn.execute(
+                "SELECT id FROM messages WHERE chat_id = ? AND client_id = ? AND user_id = ?",
+                (chat_id, fcid, user["id"])).fetchone()
+            if same is not None:
+                return _message_payload(conn, same["id"])
         if reply_to:
             target = conn.execute("SELECT id, chat_id FROM messages WHERE id = ?",
                                   (reply_to,)).fetchone()
@@ -2247,9 +2283,9 @@ async def upload_file(chat_id: int, request: Request, name: str = "", text: str 
             "VALUES (?,?,?,?,?,?,?,?,?)",
             (media_id, chat_id, user["id"], mime, 0, 0, len(blob), now, safe_name))
         cur = conn.execute(
-            "INSERT INTO messages (chat_id, user_id, text, created_at, reply_to, media_id) "
-            "VALUES (?,?,?,?,?,?)",
-            (chat_id, user["id"], text, now, reply_to, media_id))
+            "INSERT INTO messages (chat_id, user_id, text, created_at, reply_to, media_id, client_id) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (chat_id, user["id"], text, now, reply_to, media_id, fcid))
         msg_id = cur.lastrowid
         payload = _message_payload(conn, msg_id)
         conn.execute("UPDATE chat_members SET last_read_id = ? WHERE chat_id = ? AND user_id = ?",
@@ -2438,6 +2474,69 @@ def search_messages(chat_id: int, q: str = Query(..., min_length=1, max_length=1
         out = public_messages(conn, found)
     return [{"id": m["id"], "created_at": m["created_at"], "author_name": m["author_name"],
              "text": m["text"][:220], "message": m} for m in out]
+
+
+LINK_RE = re.compile(r"(?:https?://|www\.)\S+", re.IGNORECASE)
+
+
+@app.get("/api/messages/search")
+def search_all_messages(q: str = Query("", max_length=120), kind: str = "all",
+                        limit: int = 50, user=Depends(current_user)):
+    """Поиск по всей переписке: личные чаты, группы и каналы, где я состою.
+
+    kind: all — всё, photo — фото, file — файлы, link — сообщения со ссылками.
+    Своё удалённое (message_hidden) и скрытая часть чатов (chat_hidden) в выдачу не попадают;
+    чужие чаты — тоже: выбираем только сообщения чатов, где я участник.
+    Регистр и «ё»/«е» не важны — как в поиске по одному чату.
+    """
+    if kind not in ("all", "photo", "file", "link"):
+        kind = "all"
+    words = [w for w in _fold(q.strip()).split() if w]
+    limit = max(1, min(int(limit), 100))
+    if not words and kind == "all":
+        return []  # пустой запрос не вываливает всю переписку
+    me_id = user["id"]
+    found: List[dict] = []
+    with closing(db()) as conn:
+        hidden = {r["message_id"] for r in conn.execute(
+            "SELECT message_id FROM message_hidden WHERE user_id = ?", (me_id,)).fetchall()}
+        hidden_chats = {r["chat_id"]: r["hidden_up_to"] for r in conn.execute(
+            "SELECT chat_id, hidden_up_to FROM chat_hidden WHERE user_id = ?", (me_id,)).fetchall()}
+        cursor = conn.execute(
+            "SELECT msg.id, msg.chat_id, msg.user_id, msg.text, msg.created_at, "
+            "u.display_name AS author_name, u.avatar_color AS author_color, "
+            "c.type AS chat_type, c.is_channel AS chat_is_channel, "
+            "md.mime AS media_mime, md.name AS media_name "
+            "FROM messages msg JOIN users u ON u.id = msg.user_id "
+            "JOIN chats c ON c.id = msg.chat_id "
+            "JOIN chat_members cm ON cm.chat_id = msg.chat_id AND cm.user_id = ? "
+            "LEFT JOIN media md ON md.id = msg.media_id "
+            "ORDER BY msg.id DESC", (me_id,))
+        for r in cursor:
+            if r["id"] in hidden or r["id"] <= hidden_chats.get(r["chat_id"], 0):
+                continue
+            text = r["text"] or ""
+            mime = r["media_mime"] or ""
+            media_kind = "image" if mime.startswith("image/") else ("file" if mime else None)
+            if kind == "photo" and media_kind != "image":
+                continue
+            if kind == "file" and media_kind != "file":
+                continue
+            if kind == "link" and not LINK_RE.search(text):
+                continue
+            if words and not all(w in _fold(text) for w in words):
+                continue
+            found.append({
+                "id": r["id"], "chat_id": r["chat_id"],
+                "chat_title": chat_title_for(conn, r["chat_id"], me_id),
+                "chat_type": r["chat_type"], "is_channel": bool(r["chat_is_channel"]),
+                "user_id": r["user_id"], "author_name": r["author_name"],
+                "author_color": r["author_color"], "created_at": r["created_at"],
+                "text": text[:220], "media_kind": media_kind, "media_name": r["media_name"],
+            })
+            if len(found) >= limit:
+                break
+    return found
 
 
 @app.post("/api/chats/{chat_id}/read")
