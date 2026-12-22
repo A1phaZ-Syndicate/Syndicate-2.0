@@ -42,15 +42,17 @@ def main() -> int:
     plain = json.dumps(chats, ensure_ascii=False).encode()
     res.append(("список чатов сжат gzip", r.headers.get("content-encoding") == "gzip"))
     res.append(("сжатый ответ в разы меньше исходного", len(gzip.compress(plain)) < len(plain) * 0.4))
-    res.append(("все 12 чатов на месте", len(chats) == 12))
-    first = next(ch for ch in chats if ch["id"] == ids[0])
+    # Тематические каналы (новости/спорт/мемы) тоже в списке — считаем личные чаты.
+    direct = [ch for ch in chats if ch["type"] == "direct"]
+    res.append(("все 12 чатов на месте", len(direct) == 12))
+    first = next(ch for ch in direct if ch["id"] == ids[0])
     res.append(("непрочитанное посчитано (1)", first["unread"] == 1 and first["last_message"]["text"] == "ответ"))
     res.append(("последнее сообщение — своё в остальных", all(
-        ch["last_message"]["user_id"] == a["user"]["id"] for ch in chats if ch["id"] != ids[0])))
-    res.append(("непрочитанных нет там, где не писали", all(ch["unread"] == 0 for ch in chats if ch["id"] != ids[0])))
+        ch["last_message"]["user_id"] == a["user"]["id"] for ch in direct if ch["id"] != ids[0])))
+    res.append(("непрочитанных нет там, где не писали", all(ch["unread"] == 0 for ch in direct if ch["id"] != ids[0])))
 
     # статика: с ?v= кешируется навсегда, без ?v= — всегда сверяется
-    r1 = c.get("/static/app.js?v=6.21")
+    r1 = c.get("/static/app.js?v=6.27")
     r2 = c.get("/static/app.js")
     res.append(("статика с ?v= кешируется навсегда", "immutable" in r1.headers.get("cache-control", "")))
     res.append(("статика без версии — no-cache", r2.headers.get("cache-control") == "no-cache"))
@@ -77,7 +79,7 @@ def main() -> int:
     res.append(("кеш фото не стирается при обновлении оболочки", "k !== MEDIA_CACHE" in sw))
     idx = open(os.path.join(ROOT, "static", "index.html"), encoding="utf-8").read()
     appv = open(os.path.join(ROOT, "static", "app.js"), encoding="utf-8").read()
-    ver = "6.21"
+    ver = "6.27"
     res.append(("номер версии один на index.html, sw.js и app.js",
                 f"style.css?v={ver}" in idx and f"app.js?v={ver}" in idx
                 and f"style.css?v={ver}" in sw and f'APP_VERSION = "{ver}"' in appv))

@@ -12,7 +12,7 @@
 <meta name="apple-mobile-web-app-title" content="Синдикат">
 <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
 <link rel="icon" href="/static/icons/icon-32.png">
-<link rel="stylesheet" href="/static/style.css?v=6.21">
+<link rel="stylesheet" href="/static/style.css?v=6.27">
 </head>
 <body>
 
@@ -48,6 +48,14 @@
         </div>
       </div>
       <div class="side-actions">
+        <button id="btn-channels" title="Тематические каналы" aria-label="Тематические каналы">📢</button>
+        <button id="btn-search-people" type="button" title="Найти человека" aria-label="Найти человека"
+                aria-expanded="false" aria-controls="people-search-panel">
+          <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+            <circle cx="10.8" cy="10.8" r="6.3"></circle>
+            <path d="m15.5 15.5 5 5"></path>
+          </svg>
+        </button>
         <button id="btn-new-group" title="Создать группу" aria-label="Создать группу">
           <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
             <circle cx="8.5" cy="8" r="3"></circle>
@@ -61,11 +69,12 @@
       </div>
     </header>
 
-    <div class="search-wrap">
-      <input id="search" placeholder="Найти человека: имя или логин">
+    <div id="people-search-panel" class="people-search-panel hidden" aria-label="Поиск человека">
+      <div class="search-wrap">
+        <input id="search" type="search" autocomplete="off" placeholder="Имя или логин">
+      </div>
+      <div id="people" class="people hidden"></div>
     </div>
-
-    <div id="people" class="people hidden"></div>
     <div id="chat-list" class="chat-list"></div>
 
     <button id="btn-notify" class="notify-bar" title="Уведомления о новых сообщениях">
@@ -90,6 +99,7 @@
         </div>
         <!-- Покинуть чат: выйти из группы (или убрать личный чат у себя) — с подтверждением. -->
         <div class="chat-tools">
+          <button type="button" id="btn-chat-mute" class="chat-tool" title="Отключить уведомления" aria-label="Уведомления чата">🔔</button>
           <button type="button" id="btn-chat-search" class="chat-tool" title="Поиск по переписке" aria-label="Поиск по переписке">⌕</button>
           <button type="button" id="btn-group-manage" class="chat-tool hidden" title="Управление группой" aria-label="Управление группой">⋯</button>
         </div>
@@ -114,6 +124,7 @@
           <button type="submit" class="send" title="Отправить">➤</button>
         </form>
       </div>
+      <div id="channel-readonly" class="channel-readonly hidden">📢 В канале пишут только администраторы</div>
     </div>
   </main>
 </div>
@@ -198,6 +209,8 @@
     <div id="chat-actions-title" class="sheet-title">Удалить чат?</div>
     <div class="sheet-sub">У себя — чат исчезнет только у тебя, переписка у собеседника останется.</div>
     <button type="button" class="sheet-item" data-chat-act="leave">🚪 Покинуть группу</button>
+    <button type="button" class="sheet-item" data-chat-act="pin">📌 Закрепить чат</button>
+    <button type="button" class="sheet-item" data-chat-act="mute">🔕 Отключить звук</button>
     <button type="button" class="sheet-item sheet-danger" data-chat-act="delete-all">🗑 Удалить у обоих</button>
     <button type="button" class="sheet-item" data-chat-act="delete-me">👤 Удалить только у себя</button>
     <button type="button" class="sheet-item sheet-cancel" data-chat-act="cancel">Отмена</button>
@@ -214,6 +227,17 @@
   </div>
 </div>
 
+<div id="channels-modal" class="modal hidden">
+  <div class="modal-card">
+    <h2>📢 Каналы</h2>
+    <div class="modal-sub">Тематические каналы Синдиката — подпишись, если ещё нет</div>
+    <div id="channels-list" class="modal-people"></div>
+    <div class="modal-actions">
+      <button id="channels-close" class="ghost">Закрыть</button>
+    </div>
+  </div>
+</div>
+
 <div id="toast" class="toast hidden"></div>
 
 <div id="install-banner" class="install-banner hidden">
@@ -225,6 +249,6 @@
   <button id="install-close" class="install-close" title="Скрыть">✕</button>
 </div>
 
-<script src="/static/app.js?v=6.21"></script>
+<script src="/static/app.js?v=6.27"></script>
 </body>
 </html>

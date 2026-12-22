@@ -265,15 +265,14 @@ process.on('unhandledRejection', (err) => {
       Array.isArray(grpCall.member_ids) && grpCall.member_ids.length === 1 && grpCall.member_ids[0] === bob.id);
     push('после создания окно группы закрылось', doc.querySelector('#modal').classList.contains('hidden'));
 
-    // ---------- 8. поиск людей: все участники без запроса ----------
+    // ---------- 8. поиск людей: отдельная кнопка, результаты только по запросу ----------
     const peopleBefore = calls.filter((c) => c[0].includes('/api/users')).length;
-    doc.querySelector('#search').value = '';
-    doc.querySelector('#search').dispatchEvent(new window.Event('focus', { bubbles: false }));
+    click(doc.querySelector('#btn-search-people'));
     await wait(80);
-    push('фокус на пустом поиске показывает всех зарегистрированных',
-      !doc.querySelector('#people').classList.contains('hidden') &&
-      doc.querySelectorAll('#people .row').length === allUsers.length);
-    push('и пишет «Все участники: 3»', doc.querySelector('#people .people-note').textContent === 'Все участники: 3');
+    push('поиск людей раскрывается отдельной кнопкой, но пустой запрос не выводит список',
+      !doc.querySelector('#people-search-panel').classList.contains('hidden') &&
+      doc.querySelector('#people').classList.contains('hidden') &&
+      calls.filter((c) => c[0].includes('/api/users')).length === peopleBefore);
     doc.querySelector('#search').value = 'пет';
     doc.querySelector('#search').dispatchEvent(new window.Event('input', { bubbles: true }));
     await wait(320);

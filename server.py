@@ -23,7 +23,10 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
+import html as html_mod
 from contextlib import closing
+from email.utils import parsedate_to_datetime
 from typing import List, Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
@@ -170,7 +173,8 @@ CREATE TABLE IF NOT EXISTS users (
     avatar_color  TEXT NOT NULL,
     created_at    INTEGER NOT NULL,
     last_seen     INTEGER NOT NULL DEFAULT 0,
-    avatar_ver    INTEGER NOT NULL DEFAULT 0
+    avatar_ver    INTEGER NOT NULL DEFAULT 0,
+    is_bot        INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS chats (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -178,7 +182,11 @@ CREATE TABLE IF NOT EXISTS chats (
     title       TEXT,
     direct_key  TEXT UNIQUE,
     created_by  INTEGER NOT NULL REFERENCES users(id),
-    created_at  INTEGER NOT NULL
+    created_at  INTEGER NOT NULL,
+    avatar_ver  INTEGER NOT NULL DEFAULT 0,
+    is_channel  INTEGER NOT NULL DEFAULT 0,
+    channel_key TEXT,
+    channel_about TEXT
 );
 CREATE TABLE IF NOT EXISTS chat_members (
     chat_id      INTEGER NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
@@ -186,6 +194,8 @@ CREATE TABLE IF NOT EXISTS chat_members (
     role         TEXT NOT NULL DEFAULT 'member',
     joined_at    INTEGER NOT NULL,
     last_read_id INTEGER NOT NULL DEFAULT 0,
+    pinned       INTEGER NOT NULL DEFAULT 0,
+    muted        INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (chat_id, user_id)
 );
 CREATE TABLE IF NOT EXISTS messages (
@@ -248,6 +258,12 @@ CREATE TABLE IF NOT EXISTS media (
     name       TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_media_chat ON media(chat_id);
+-- Что уже приходило из лент в канал: один и тот же пост дважды не публикуем.
+CREATE TABLE IF NOT EXISTS feed_items (
+    url        TEXT PRIMARY KEY,
+    chat_id    INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+);
 -- Что я удалил у себя: сообщение остаётся в базе для остальных, а мне не показывается.
 CREATE TABLE IF NOT EXISTS message_hidden (
     message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
@@ -263,6 +279,14 @@ CREATE TABLE IF NOT EXISTS chat_hidden (
     hidden_at    INTEGER NOT NULL,
     PRIMARY KEY (chat_id, user_id)
 );
+-- Ссылка-приглашение в группу: одна активная на чат, пока её не отзовут.
+CREATE TABLE IF NOT EXISTS group_invites (
+    code       TEXT PRIMARY KEY,
+    chat_id    INTEGER NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+    created_by INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_invites_chat ON group_invites(chat_id);
 """
 
 PALETTE = ["#e17076", "#7bc862", "#e5ca77", "#65aadd", "#a695e7",
@@ -301,6 +325,22 @@ def init_db() -> None:
         cols = {r["name"] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
         if "avatar_ver" not in cols:
             conn.execute("ALTER TABLE users ADD COLUMN avatar_ver INTEGER NOT NULL DEFAULT 0")
+        if "is_bot" not in cols:
+            conn.execute("ALTER TABLE users ADD COLUMN is_bot INTEGER NOT NULL DEFAULT 0")
+        chat_cols = {r["name"] for r in conn.execute("PRAGMA table_info(chats)").fetchall()}
+        if "avatar_ver" not in chat_cols:
+            conn.execute("ALTER TABLE chats ADD COLUMN avatar_ver INTEGER NOT NULL DEFAULT 0")
+        if "is_channel" not in chat_cols:
+            conn.execute("ALTER TABLE chats ADD COLUMN is_channel INTEGER NOT NULL DEFAULT 0")
+        if "channel_key" not in chat_cols:
+            conn.execute("ALTER TABLE chats ADD COLUMN channel_key TEXT")
+        if "channel_about" not in chat_cols:
+            conn.execute("ALTER TABLE chats ADD COLUMN channel_about TEXT")
+        cmcols = {r["name"] for r in conn.execute("PRAGMA table_info(chat_members)").fetchall()}
+        if "pinned" not in cmcols:
+            conn.execute("ALTER TABLE chat_members ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
+        if "muted" not in cmcols:
+            conn.execute("ALTER TABLE chat_members ADD COLUMN muted INTEGER NOT NULL DEFAULT 0")
         mcols = {r["name"] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
         if "reply_to" not in mcols:
             conn.execute("ALTER TABLE messages ADD COLUMN reply_to INTEGER")
@@ -826,6 +866,11 @@ class MemberRoleIn(BaseModel):
     role: str = Field(pattern="^(admin|member)$")
 
 
+class ChatSettingsIn(BaseModel):
+    pinned: Optional[bool] = None
+    muted: Optional[bool] = None
+
+
 class PushSubIn(BaseModel):
     subscription: dict = Field(default_factory=dict)
 
@@ -843,6 +888,25 @@ class AvatarIn(BaseModel):
 
 def _avatar_path(user_id: int) -> str:
     return os.path.join(AVATAR_DIR, f"{user_id}.img")
+
+
+def _group_avatar_path(chat_id: int) -> str:
+    return os.path.join(AVATAR_DIR, f"group_{chat_id}.img")
+
+
+def _group_avatar_ids() -> set:
+    try:
+        return {int(name[6:-4]) for name in os.listdir(AVATAR_DIR)
+                if name.startswith("group_") and name.endswith(".img")
+                and name[6:-4].isdigit()}
+    except OSError:
+        return set()
+
+
+def group_avatar_url(chat_id: int, version: int, available: bool = True) -> Optional[str]:
+    if not version or not available:
+        return None
+    return f"/api/group-avatar/{chat_id}?v={version}"
 
 
 def _image_type(blob: bytes) -> Optional[str]:
@@ -1062,7 +1126,7 @@ def chat_payload(conn: sqlite3.Connection, chat_id: int, me_id: int) -> Optional
         "AND NOT EXISTS (SELECT 1 FROM message_hidden mh WHERE mh.message_id = msg.id AND mh.user_id = ?) "
         "ORDER BY msg.id DESC LIMIT 1", (chat_id, hidden_up_to, me_id)).fetchone()
     mine = conn.execute(
-        "SELECT last_read_id FROM chat_members WHERE chat_id = ? AND user_id = ?",
+        "SELECT last_read_id, pinned, muted FROM chat_members WHERE chat_id = ? AND user_id = ?",
         (chat_id, me_id)).fetchone()
     last_read = mine["last_read_id"] if mine else 0
     unread = conn.execute(
@@ -1079,7 +1143,11 @@ def chat_payload(conn: sqlite3.Connection, chat_id: int, me_id: int) -> Optional
         "id": chat["id"],
         "type": chat["type"],
         "title": title,
+        "is_channel": bool(chat["is_channel"]),
+        "channel_about": chat["channel_about"],
         "created_by": chat["created_by"],
+        "avatar": group_avatar_url(chat_id, chat["avatar_ver"],
+                                   os.path.exists(_group_avatar_path(chat_id))) if chat["type"] == "group" else None,
         "members": [dict(user_public(m), role=m["member_role"]) for m in members],
         "my_role": next((m["member_role"] for m in members if m["id"] == me_id), "member"),
         "pinned_message_id": (lambda r: r["message_id"] if r else None)(
@@ -1088,6 +1156,8 @@ def chat_payload(conn: sqlite3.Connection, chat_id: int, me_id: int) -> Optional
             last, reply_public(conn, last["reply_to"]), media_public(conn, last["media_id"]))) if last else None,
         "unread": unread,
         "last_read_id": last_read,
+        "pinned": bool(mine["pinned"]) if mine else False,
+        "muted": bool(mine["muted"]) if mine else False,
         "created_at": chat["created_at"],
     }
 
@@ -1110,6 +1180,371 @@ def touch_last_seen(user_id: int) -> None:
                      (int(time.time()), user_id))
 
 
+# ---------------------------------------------------------------- тематические каналы
+#
+# Каналы-ленты, на которые подписан каждый: новости, спорт и мемы.
+# Пишут в канал только администраторы (бот канала), читают все подписчики.
+# Новости и спорт обновляются из RSS-лент фоновым потоком.
+
+THEMATIC_CHANNELS = [
+    {
+        "key": "news",
+        "title": "📰 Новости",
+        "about": "Главное из новостных лент — коротко и без воды. Канал обновляется сам.",
+        "bot": "news_syndicate",
+        "bot_name": "Новости · Синдикат",
+        "color": "#b3475a",
+    },
+    {
+        "key": "sport",
+        "title": "⚽ Спорт",
+        "about": "Футбол, хоккей, бокс и остальной спорт — свежие новости круглый день.",
+        "bot": "sport_syndicate",
+        "bot_name": "Спорт · Синдикат",
+        "color": "#2f7d55",
+    },
+    {
+        "key": "memes",
+        "title": "😄 Мемы",
+        "about": "Мемы и анекдоты для настроения. Заходи, когда грустно.",
+        "bot": "memes_syndicate",
+        "bot_name": "Мемы · Синдикат",
+        "color": "#b8862a",
+    },
+]
+
+# Что откуда тянем: (подпись источника, адрес RSS).
+CHANNEL_FEEDS = {
+    "news": [("Лента.ру", "https://lenta.ru/rss/news")],
+    "sport": [("Sports.ru", "https://www.sports.ru/rss/all_news.xml"),
+              ("Чемпионат", "https://www.championat.com/rss/news/")],
+    "memes": [("Анекдоты", "https://anekdot.ru/rss/export_j.xml")],
+}
+FEED_INTERVAL = int(os.environ.get("FEED_INTERVAL", "1200"))   # как часто ходить по лентам, сек
+FEED_FIRST_LIMIT = 10   # сколько постов положить в канал при первом заходе
+FEED_CYCLE_LIMIT = 3    # не больше стольких новых постов за один заход
+
+# Текстовые мемы для стартового наполнения канала «Мемы» (рядом с картинками).
+MEME_TEXTS = [
+    "В чате 40 непрочитанных. Ты: «сейчас всё посмотрю».",
+    "— Как дела?\n— Как в анекдоте: смешно, но грустно.",
+    "Сегодня в планах: ничего. Уже начал — идёт отлично.",
+    "Утро добрым не бывает. Оно бывает только у тех, кто ещё спит.",
+]
+
+
+def _ensure_channels() -> None:
+    """Создаёт тематические каналы, если их ещё нет, и подписывает на них всех."""
+    now = int(time.time())
+    created: List[str] = []
+    with closing(db()) as conn, conn:
+        for spec in THEMATIC_CHANNELS:
+            if conn.execute("SELECT 1 FROM chats WHERE channel_key = ?", (spec["key"],)).fetchone():
+                continue
+            bot = conn.execute("SELECT id FROM users WHERE username = ?", (spec["bot"],)).fetchone()
+            if bot is None:
+                cur = conn.execute(
+                    "INSERT INTO users (username, display_name, password_hash, avatar_color, "
+                    "created_at, last_seen, is_bot) VALUES (?,?,?,?,?,?,1)",
+                    (spec["bot"], spec["bot_name"], "!", spec["color"], now, 0))
+                bot_id = cur.lastrowid
+            else:
+                bot_id = bot["id"]
+            cur = conn.execute(
+                "INSERT INTO chats (type, title, created_by, created_at, is_channel, channel_key, channel_about) "
+                "VALUES ('group', ?, ?, ?, 1, ?, ?)",
+                (spec["title"], bot_id, now, spec["key"], spec["about"]))
+            chat_id = cur.lastrowid
+            conn.execute(
+                "INSERT OR IGNORE INTO chat_members (chat_id, user_id, role, joined_at) VALUES (?,?,?,?)",
+                (chat_id, bot_id, "admin", now))
+            for row in conn.execute("SELECT id FROM users WHERE is_bot = 0").fetchall():
+                conn.execute(
+                    "INSERT OR IGNORE INTO chat_members (chat_id, user_id, role, joined_at) VALUES (?,?,?,?)",
+                    (chat_id, row["id"], "member", now))
+            _seed_channel(conn, chat_id, spec, bot_id, now)
+            created.append(spec["title"])
+    if created:
+        print(f"[каналы] созданы: {', '.join(created)}", flush=True)
+
+
+def subscribe_new_user(conn: sqlite3.Connection, user_id: int, now: int) -> None:
+    """Новый участник сразу подписан на все тематические каналы."""
+    for row in conn.execute("SELECT id FROM chats WHERE is_channel = 1").fetchall():
+        conn.execute(
+            "INSERT OR IGNORE INTO chat_members (chat_id, user_id, role, joined_at) VALUES (?,?,?,?)",
+            (row["id"], user_id, "member", now))
+
+
+def _seed_channel(conn: sqlite3.Connection, chat_id: int, spec: dict, bot_id: int, now: int) -> None:
+    """Стартовые посты канала: картинки-мемы из static/seed/memes и пара текстовых."""
+    if spec["key"] != "memes":
+        return
+    folder = os.path.join(STATIC_DIR, "seed", "memes")
+    try:
+        with open(os.path.join(folder, "memes.json"), "r", encoding="utf-8") as handle:
+            manifest = json.load(handle)
+    except (OSError, ValueError):
+        manifest = []
+    for item in manifest:
+        try:
+            with open(os.path.join(folder, item.get("file", "")), "rb") as handle:
+                blob = handle.read()
+        except OSError:
+            continue
+        mime = _image_type(blob)
+        if not mime or len(blob) > MAX_IMAGE_BYTES:
+            continue
+        media_id = secrets.token_hex(16)
+        try:
+            os.makedirs(MEDIA_DIR, exist_ok=True)
+            with open(_media_path(media_id), "wb") as handle:
+                handle.write(blob)
+        except OSError:
+            continue
+        conn.execute(
+            "INSERT INTO media (id, chat_id, user_id, mime, width, height, size, created_at, name) "
+            "VALUES (?,?,?,?,?,?,?,?,?)",
+            (media_id, chat_id, bot_id, mime, int(item.get("width") or 0),
+             int(item.get("height") or 0), len(blob), now, item.get("file")))
+        conn.execute(
+            "INSERT INTO messages (chat_id, user_id, text, created_at, media_id) VALUES (?,?,?,?,?)",
+            (chat_id, bot_id, item.get("caption") or "", now, media_id))
+    for text in MEME_TEXTS:
+        conn.execute("INSERT INTO messages (chat_id, user_id, text, created_at) VALUES (?,?,?,?)",
+                     (chat_id, bot_id, text, now))
+
+
+def _muted_member_ids(conn: sqlite3.Connection, chat_id: int) -> set:
+    """Кому чат/канал «без звука»: push им не шлём (только личное упоминание @логин)."""
+    return {r["user_id"] for r in conn.execute(
+        "SELECT user_id FROM chat_members WHERE chat_id = ? AND muted = 1", (chat_id,)).fetchall()}
+
+
+def _channel_push_targets(conn: sqlite3.Connection, chat_id: int) -> List[int]:
+    """Кому слать push о новых постах канала: все подписчики, кроме «без звука»."""
+    muted = _muted_member_ids(conn, chat_id)
+    return [uid for uid in chat_member_ids(conn, chat_id) if uid not in muted]
+
+
+def _channel_write_forbidden(conn: sqlite3.Connection, chat_id: int, role: str) -> bool:
+    """В канале писать может только администратор; в обычной группе — любой участник."""
+    if role == "admin":
+        return False
+    row = conn.execute("SELECT is_channel FROM chats WHERE id = ?", (chat_id,)).fetchone()
+    return bool(row and row["is_channel"])
+
+
+# ---- лента: RSS -> посты канала
+
+def _local_tag(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1]
+
+
+def _strip_html(text: str) -> str:
+    """Текст из RSS: <br> в переводы строк, теги и сущности — долой."""
+    text = re.sub(r"(?i)<br\s*/?>", "\n", text or "")
+    text = re.sub(r"(?i)</p\s*>", "\n", text)
+    text = re.sub(r"<[^>]+>", "", text)
+    text = html_mod.unescape(text)
+    text = re.sub(r"[ \t]+", " ", text)
+    return text.strip()
+
+
+def _feed_items(blob: bytes) -> List[dict]:
+    """Разобрать RSS/Atom в список записей."""
+    root = ET.fromstring(blob)
+    items: List[dict] = []
+    for node in root.iter():
+        if _local_tag(node.tag) not in ("item", "entry"):
+            continue
+        item = {"title": "", "description": "", "link": "", "guid": "", "enclosure": "", "pubDate": ""}
+        for child in list(node):
+            name = _local_tag(child.tag)
+            if name == "link":
+                item["link"] = (child.text or "").strip() or child.attrib.get("href", "")
+            elif name == "enclosure":
+                item["enclosure"] = child.attrib.get("url") or ""
+            elif name == "guid":
+                item["guid"] = (child.text or "").strip()
+            elif name in ("title", "description", "summary", "pubDate", "published", "updated"):
+                key = {"summary": "description", "published": "pubDate", "updated": "pubDate"}.get(name, name)
+                item[key] = (child.text or "").strip()
+        item["guid"] = item["guid"] or item["link"]
+        if item["guid"]:
+            items.append(item)
+    return items
+
+
+def _feed_ts(value: str) -> int:
+    try:
+        return int(parsedate_to_datetime(value).timestamp())
+    except Exception:
+        return 0
+
+
+def _fetch_bytes(url: str, timeout: float = 12.0) -> bytes:
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Syndicate channel feed)"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read(2_000_000)
+
+
+def _image_size(blob: bytes):
+    """Ширина и высота картинки по её заголовку — без библиотеки картинок."""
+    if blob[:8] == b"\x89PNG\r\n\x1a\n" and len(blob) >= 24:
+        return int.from_bytes(blob[16:20], "big"), int.from_bytes(blob[20:24], "big")
+    if blob[:3] == b"\xff\xd8\xff":
+        i = 2
+        while i + 9 < len(blob):
+            if blob[i] != 0xFF:
+                i += 1
+                continue
+            marker = blob[i + 1]
+            if marker in (0xD8, 0xD9) or 0xD0 <= marker <= 0xD7:
+                i += 2
+                continue
+            size = int.from_bytes(blob[i + 2:i + 4], "big")
+            if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+                return int.from_bytes(blob[i + 7:i + 9], "big"), int.from_bytes(blob[i + 5:i + 7], "big")
+            i += 2 + size
+    return 0, 0
+
+
+# Грубости и взрослые шутки из ленты анекдотов в канал не пускаем.
+FEED_BLOCK = re.compile(r"(?i)(секс|порн|шлюх|проститут|жмж|мжм|свинг|минет|сиськ|блюд|хуй|пизд|бля|\bеб(?:ать|ал|ет|ут)\b|насил|изнасил|суицид|наркот)")
+
+
+def _feed_blocked(kind: str, item: dict) -> bool:
+    if kind != "memes":
+        return False
+    hay = f"{item.get('title') or ''} {item.get('description') or ''}".lower()
+    return bool(FEED_BLOCK.search(hay))
+
+
+def _feed_text(kind: str, item: dict) -> str:
+    """Текст поста канала из записи ленты."""
+    title = _strip_html(item.get("title") or "")
+    desc = _strip_html(item.get("description") or "")
+    link = item.get("link") or ""
+    if kind == "memes":
+        body = desc or title
+        return f"{body}\n\n{link}".strip() if link else body
+    parts: List[str] = []
+    if title:
+        parts.append(title)
+    if desc and desc != title:
+        parts.append(desc if len(desc) <= 300 else desc[:297].rstrip() + "…")
+    if link:
+        parts.append(link)
+    return "\n\n".join(parts)
+
+
+def _feed_cycle() -> int:
+    """Один заход по лентам: новое — постами в канал, всё виденное — в feed_items."""
+    posted = 0
+    with closing(db()) as conn:
+        channels = {r["channel_key"]: r for r in conn.execute(
+            "SELECT id, channel_key, created_by, title FROM chats "
+            "WHERE is_channel = 1 AND channel_key IS NOT NULL").fetchall()}
+    for key, feeds in CHANNEL_FEEDS.items():
+        channel = channels.get(key)
+        if channel is None:
+            continue
+        chat_id = channel["id"]
+        candidates: List[tuple] = []
+        for _source, url in feeds:
+            try:
+                for item in _feed_items(_fetch_bytes(url)):
+                    candidates.append((_feed_ts(item.get("pubDate") or ""), item["guid"], item))
+            except Exception as exc:
+                print(f"[каналы] лента {url} не ответила: {exc}", flush=True)
+        if not candidates:
+            continue
+        candidates.sort(key=lambda x: -x[0])
+        payloads: List[dict] = []
+        with closing(db()) as conn, conn:
+            known = {r["url"] for r in conn.execute(
+                "SELECT url FROM feed_items WHERE chat_id = ?", (chat_id,)).fetchall()}
+            unseen = [c for c in candidates if c[1] not in known]
+            limit = FEED_FIRST_LIMIT if not known else FEED_CYCLE_LIMIT
+            to_post = list(reversed(unseen[:limit]))  # старые раньше, свежие ниже
+            now = int(time.time())
+            for _ts, uid, _item in unseen:
+                conn.execute("INSERT OR IGNORE INTO feed_items (url, chat_id, created_at) VALUES (?,?,?)",
+                             (uid, chat_id, now))
+            for _ts, _uid, item in to_post:
+                if _feed_blocked(key, item):
+                    continue
+                text = _feed_text(key, item)
+                if not text:
+                    continue
+                media_id = None
+                image_url = item.get("enclosure") or ""
+                if image_url.startswith("http"):
+                    try:
+                        blob = _fetch_bytes(image_url, timeout=8)
+                        mime = _image_type(blob) if blob else None
+                        if mime and len(blob) <= MAX_IMAGE_BYTES:
+                            media_id = secrets.token_hex(16)
+                            os.makedirs(MEDIA_DIR, exist_ok=True)
+                            with open(_media_path(media_id), "wb") as handle:
+                                handle.write(blob)
+                            width, height = _image_size(blob)
+                            conn.execute(
+                                "INSERT INTO media (id, chat_id, user_id, mime, width, height, size, created_at) "
+                                "VALUES (?,?,?,?,?,?,?,?)",
+                                (media_id, chat_id, channel["created_by"], mime, width, height, len(blob), now))
+                    except Exception:
+                        media_id = None
+                cur = conn.execute(
+                    "INSERT INTO messages (chat_id, user_id, text, created_at, media_id) VALUES (?,?,?,?,?)",
+                    (chat_id, channel["created_by"], text, now, media_id))
+                payloads.append(_message_payload(conn, cur.lastrowid))
+            posted += len(payloads)
+        if payloads:
+            _announce_channel_posts(chat_id, channel["title"], payloads)
+    return posted
+
+
+_MAIN_LOOP: Optional[asyncio.AbstractEventLoop] = None
+_FEED_THREAD: Optional[threading.Thread] = None
+
+
+def _announce_channel_posts(chat_id: int, title: str, payloads: List[dict]) -> None:
+    """Новые посты ленты: в сокеты — каждый, push — один на пачку (по последнему)."""
+    loop = _MAIN_LOOP
+    if loop is None or not payloads:
+        return
+
+    async def announce() -> None:
+        with closing(db()) as conn:
+            members = chat_member_ids(conn, chat_id)
+            targets = _channel_push_targets(conn, chat_id)
+        for payload in payloads:
+            await hub.broadcast(members, {"type": "message", "message": payload})
+        if not targets:
+            return
+        newest = payloads[-1]
+        preview = _message_preview(newest.get("text") or "", newest.get("media"))
+        push_soon(targets, {"title": title,
+                            "body": (preview or "Новый пост в канале")[:200],
+                            "url": f"/?chat={chat_id}", "tag": f"chat-{chat_id}"})
+    try:
+        asyncio.run_coroutine_threadsafe(announce(), loop)
+    except RuntimeError:
+        pass
+
+
+def _feed_scheduler() -> None:
+    time.sleep(5)
+    while True:
+        try:
+            _feed_cycle()
+        except Exception as exc:
+            print(f"[каналы] лента не обновилась: {exc}", flush=True)
+        time.sleep(FEED_INTERVAL)
+
+
 # ---------------------------------------------------------------- приложение
 
 app = FastAPI(title="Syndicate Messenger", docs_url=None, redoc_url=None)
@@ -1117,6 +1552,7 @@ app = FastAPI(title="Syndicate Messenger", docs_url=None, redoc_url=None)
 # На мобильной сети это главное, что ускоряет первую загрузку.
 app.add_middleware(GZipMiddleware, minimum_size=500)
 init_db()
+_ensure_channels()
 init_push()
 init_fcm()
 
@@ -1166,6 +1602,18 @@ def start_backup_scheduler() -> None:
         _BACKUP_THREAD.start()
 
 
+@app.on_event("startup")
+async def start_channel_feeds() -> None:
+    """Запоминаем цикл событий (лента шлёт посты из фонового потока) и запускаем её."""
+    global _MAIN_LOOP, _FEED_THREAD
+    _MAIN_LOOP = asyncio.get_running_loop()
+    if os.environ.get("FEED_ENABLED", "1").strip().lower() in {"0", "false", "no", "off"}:
+        return
+    if _FEED_THREAD is None or not _FEED_THREAD.is_alive():
+        _FEED_THREAD = threading.Thread(target=_feed_scheduler, name="syndicate-feeds", daemon=True)
+        _FEED_THREAD.start()
+
+
 @app.get("/")
 def index():
     return FileResponse(os.path.join(STATIC_DIR, "index.html"),
@@ -1202,7 +1650,7 @@ def healthz():
     """Проверка живости + ответ на главный вопрос: база на диске или нет."""
     started = time.perf_counter()
     with closing(db()) as conn:
-        users = conn.execute("SELECT COUNT(*) AS c FROM users").fetchone()["c"]
+        users = conn.execute("SELECT COUNT(*) AS c FROM users WHERE is_bot = 0").fetchone()["c"]
         messages = conn.execute("SELECT COUNT(*) AS c FROM messages").fetchone()["c"]
         try:
             journal = str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
@@ -1239,6 +1687,7 @@ async def register(data: RegisterIn):
             (username, display, password_hash,
              PALETTE[secrets.randbelow(len(PALETTE))], now, now))
         user_id = cur.lastrowid
+        subscribe_new_user(conn, user_id, now)
         user = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
         others = [r["id"] for r in conn.execute(
             "SELECT id FROM users WHERE id != ?", (user_id,)).fetchall()]
@@ -1276,6 +1725,20 @@ def get_avatar(user_id: int):
     with open(path, "rb") as handle:
         head = handle.read(12)
     media = _image_type(head) or "image/jpeg"
+    return FileResponse(path, media_type=media,
+                        headers={"Cache-Control": "public, max-age=31536000, immutable"})
+
+
+@app.get("/api/group-avatar/{chat_id}")
+def get_group_avatar(chat_id: int):
+    """Аватар группы. Как и аватары профилей, изображение публично и кэшируется по версии."""
+    with closing(db()) as conn:
+        row = conn.execute("SELECT type, avatar_ver FROM chats WHERE id=?", (chat_id,)).fetchone()
+    path = _group_avatar_path(chat_id)
+    if not row or row["type"] != "group" or not row["avatar_ver"] or not os.path.exists(path):
+        raise HTTPException(404, "Нет аватара группы")
+    with open(path, "rb") as handle:
+        media = _image_type(handle.read(12)) or "image/jpeg"
     return FileResponse(path, media_type=media,
                         headers={"Cache-Control": "public, max-age=31536000, immutable"})
 
@@ -1400,7 +1863,7 @@ def list_users(q: str = "", limit: int = 200, user=Depends(current_user)):
     limit = max(1, min(int(limit), 500))
     words = [w for w in _fold(q.strip()).split() if w]
     with closing(db()) as conn:
-        rows = conn.execute("SELECT * FROM users WHERE id != ? ORDER BY display_name",
+        rows = conn.execute("SELECT * FROM users WHERE id != ? AND is_bot = 0 ORDER BY display_name",
                             (user["id"],)).fetchall()
     if words:
         def matches(row) -> bool:
@@ -1423,6 +1886,7 @@ def list_chats(user=Depends(current_user)):
     with closing(db()) as conn:
         rows = conn.execute(
             "SELECT c.*, m.last_read_id AS my_last_read, m.role AS my_role, "
+            "m.pinned AS my_pinned, m.muted AS my_muted, "
             "(SELECT pm.message_id FROM pinned_messages pm WHERE pm.chat_id=c.id) AS pinned_message_id "
             "FROM chat_members m "
             "JOIN chats c ON c.id = m.chat_id WHERE m.user_id = ?", (me_id,)).fetchall()
@@ -1463,6 +1927,7 @@ def list_chats(user=Depends(current_user)):
             "GROUP BY msg.chat_id", [me_id, me_id, *ids, me_id, me_id]).fetchall()}
 
         photos = _avatar_ids()
+        group_photos = _group_avatar_ids()
         chats = []
         for row in rows:
             cid = row["id"]
@@ -1479,17 +1944,23 @@ def list_chats(user=Depends(current_user)):
                 "id": cid,
                 "type": row["type"],
                 "title": title,
+                "is_channel": bool(row["is_channel"]),
+                "channel_about": row["channel_about"],
                 "created_by": row["created_by"],
+                "avatar": group_avatar_url(cid, row["avatar_ver"], cid in group_photos) if row["type"] == "group" else None,
                 "members": [dict(user_public(m, photos), role=m["member_role"]) for m in mem],
                 "my_role": next((m["member_role"] for m in mem if m["id"] == me_id), "member"),
                 "pinned_message_id": row["pinned_message_id"] if "pinned_message_id" in row.keys() else None,
                 "last_message": last_by_chat.get(cid),
                 "unread": unread.get(cid, 0),
                 "last_read_id": row["my_last_read"] or 0,
+                "pinned": bool(row["my_pinned"]),
+                "muted": bool(row["my_muted"]),
                 "created_at": row["created_at"],
             })
-    chats.sort(key=lambda c: (c["last_message"]["created_at"] if c["last_message"]
-                              else c["created_at"]), reverse=True)
+    chats.sort(key=lambda c: (0 if c["pinned"] else 1,
+                              -(c["last_message"]["created_at"] if c["last_message"]
+                                else c["created_at"])))
     return chats
 
 
@@ -1614,19 +2085,48 @@ def _message_preview(text: str, media: Optional[dict]) -> str:
     return "Фото"
 
 
+MENTION_RE = re.compile(r"(?<![\w@])@([A-Za-z0-9_.-]{2,32})")
+
+
+def _mention_ids(conn: sqlite3.Connection, chat_id: int, text: Optional[str]) -> List[int]:
+    """Кого из участников чата упомянули через @логин."""
+    if not text:
+        return []
+    names = {m.group(1).casefold() for m in MENTION_RE.finditer(text)}
+    if not names:
+        return []
+    rows = conn.execute(
+        "SELECT u.id, u.username FROM chat_members m JOIN users u ON u.id = m.user_id "
+        "WHERE m.chat_id = ?", (chat_id,)).fetchall()
+    return [r["id"] for r in rows if r["username"].casefold() in names]
+
+
 async def _announce_message(members: List[int], titles: dict, payload: dict,
                             user, preview: str) -> None:
-    """Разослать новое сообщение в сокеты и push — один код на все виды отправки."""
+    """Разослать новое сообщение в сокеты и push — один код на все виды отправки.
+
+    Чат «без звука» push не шлёт, но упоминание @логин всё равно пробивается.
+    """
     await hub.broadcast(members, {"type": "message", "message": payload})
     short = preview if len(preview) <= 120 else preview[:117] + "\u2026"
-    push_soon(
-        members,
-        lambda uid: {"title": titles.get(uid, "\u0421\u0438\u043d\u0434\u0438\u043a\u0430\u0442"),
-                     "body": f"{user['display_name']}: {short}",
-                     "url": f"/?chat={payload['chat_id']}",
-                     "tag": f"chat-{payload['chat_id']}"},
-        exclude=user["id"],
-    )
+    chat_id = payload["chat_id"]
+    with closing(db()) as conn:
+        muted = {r["user_id"] for r in conn.execute(
+            "SELECT user_id FROM chat_members WHERE chat_id = ? AND muted = 1", (chat_id,)).fetchall()}
+        mentioned = set(_mention_ids(conn, chat_id, payload.get("text")))
+    targets = [uid for uid in members
+               if uid != user["id"] and (uid not in muted or uid in mentioned)]
+
+    def push_body(uid: int) -> dict:
+        title = titles.get(uid, "\u0421\u0438\u043d\u0434\u0438\u043a\u0430\u0442")
+        if uid in mentioned:
+            title = "Вас упомянули · " + title
+        return {"title": title,
+                "body": f"{user['display_name']}: {short}",
+                "url": f"/?chat={chat_id}",
+                "tag": f"chat-{chat_id}"}
+
+    push_soon(targets, push_body, exclude=user["id"])
 
 
 @app.post("/api/chats/{chat_id}/messages")
@@ -1655,10 +2155,12 @@ async def post_message(chat_id: int, data: MessageIn, user=Depends(current_user)
     media_id = None
     with closing(db()) as conn, conn:
         member = conn.execute(
-            "SELECT 1 FROM chat_members WHERE chat_id = ? AND user_id = ?",
+            "SELECT role FROM chat_members WHERE chat_id = ? AND user_id = ?",
             (chat_id, user["id"])).fetchone()
         if not member:
             raise HTTPException(403, "\u041d\u0435\u0442 \u0434\u043e\u0441\u0442\u0443\u043f\u0430 \u043a \u044d\u0442\u043e\u043c\u0443 \u0447\u0430\u0442\u0443")
+        if _channel_write_forbidden(conn, chat_id, member["role"]):
+            raise HTTPException(403, "В канале пишут только администраторы")
         if data.reply_to:
             target = conn.execute("SELECT id, chat_id FROM messages WHERE id = ?",
                                   (data.reply_to,)).fetchone()
@@ -1722,10 +2224,12 @@ async def upload_file(chat_id: int, request: Request, name: str = "", text: str 
     now = int(time.time())
     with closing(db()) as conn, conn:
         member = conn.execute(
-            "SELECT 1 FROM chat_members WHERE chat_id = ? AND user_id = ?",
+            "SELECT role FROM chat_members WHERE chat_id = ? AND user_id = ?",
             (chat_id, user["id"])).fetchone()
         if not member:
             raise HTTPException(403, "\u041d\u0435\u0442 \u0434\u043e\u0441\u0442\u0443\u043f\u0430 \u043a \u044d\u0442\u043e\u043c\u0443 \u0447\u0430\u0442\u0443")
+        if _channel_write_forbidden(conn, chat_id, member["role"]):
+            raise HTTPException(403, "В канале пишут только администраторы")
         if reply_to:
             target = conn.execute("SELECT id, chat_id FROM messages WHERE id = ?",
                                   (reply_to,)).fetchone()
@@ -1771,10 +2275,12 @@ async def forward_message(chat_id: int, data: ForwardIn, user=Depends(current_us
     now = int(time.time())
     with closing(db()) as conn, conn:
         member = conn.execute(
-            "SELECT 1 FROM chat_members WHERE chat_id = ? AND user_id = ?",
+            "SELECT role FROM chat_members WHERE chat_id = ? AND user_id = ?",
             (chat_id, user["id"])).fetchone()
         if not member:
             raise HTTPException(403, "\u041d\u0435\u0442 \u0434\u043e\u0441\u0442\u0443\u043f\u0430 \u043a \u044d\u0442\u043e\u043c\u0443 \u0447\u0430\u0442\u0443")
+        if _channel_write_forbidden(conn, chat_id, member["role"]):
+            raise HTTPException(403, "В канале пишут только администраторы")
         src = conn.execute(
             "SELECT msg.*, u.display_name AS author_name FROM messages msg "
             "JOIN users u ON u.id = msg.user_id WHERE msg.id = ?",
@@ -2239,6 +2745,203 @@ async def push_test(user=Depends(current_user)):
     return {"ok": True, "sent": sent, "enabled": bool(PUSH_LIB and VAPID_PUBLIC)}
 
 
+@app.post("/api/chats/{chat_id}/avatar")
+async def set_group_avatar(chat_id: int, data: AvatarIn, user=Depends(current_user)):
+    raw = data.image.strip()
+    if raw.startswith("data:"):
+        raw = raw.split(",", 1)[1] if "," in raw else ""
+    try:
+        blob = base64.b64decode(raw, validate=True)
+    except Exception:
+        raise HTTPException(400, "Картинка не распознана")
+    if not blob:
+        raise HTTPException(400, "Пустая картинка")
+    if len(blob) > 600 * 1024:
+        raise HTTPException(413, "Картинка больше 600 КБ")
+    if not _image_type(blob):
+        raise HTTPException(400, "Подойдёт JPEG, PNG или WebP")
+    with closing(db()) as conn, conn:
+        row = conn.execute("SELECT c.type, m.role FROM chats c JOIN chat_members m "
+                           "ON m.chat_id=c.id WHERE c.id=? AND m.user_id=?",
+                           (chat_id, user["id"])).fetchone()
+        if not row:
+            raise HTTPException(403, "Нет доступа к этому чату")
+        if row["type"] != "group":
+            raise HTTPException(400, "Это не группа")
+        chat = conn.execute("SELECT created_by FROM chats WHERE id=?", (chat_id,)).fetchone()
+        if user["id"] != chat["created_by"] and row["role"] != "admin":
+            raise HTTPException(403, "Менять аватар группы могут только администраторы")
+        try:
+            os.makedirs(AVATAR_DIR, exist_ok=True)
+            path = _group_avatar_path(chat_id)
+            tmp = path + ".tmp"
+            with open(tmp, "wb") as handle:
+                handle.write(blob)
+            os.replace(tmp, path)
+        except OSError as exc:
+            raise HTTPException(500, f"Не удалось сохранить аватар группы: {exc}")
+        conn.execute("UPDATE chats SET avatar_ver=avatar_ver+1 WHERE id=?", (chat_id,))
+        members = chat_member_ids(conn, chat_id)
+        packets = [(uid, chat_payload(conn, chat_id, uid)) for uid in members]
+    for uid, packet in packets:
+        if packet:
+            await hub.send(uid, {"type": "chat_upsert", "chat": packet})
+    return {"ok": True, "avatar": packets[0][1]["avatar"] if packets and packets[0][1] else None}
+
+
+@app.delete("/api/chats/{chat_id}/avatar")
+async def clear_group_avatar(chat_id: int, user=Depends(current_user)):
+    with closing(db()) as conn, conn:
+        row = conn.execute("SELECT c.type, c.created_by, m.role FROM chats c JOIN chat_members m "
+                           "ON m.chat_id=c.id WHERE c.id=? AND m.user_id=?",
+                           (chat_id, user["id"])).fetchone()
+        if not row:
+            raise HTTPException(403, "Нет доступа к этому чату")
+        if row["type"] != "group":
+            raise HTTPException(400, "Это не группа")
+        if user["id"] != row["created_by"] and row["role"] != "admin":
+            raise HTTPException(403, "Менять аватар группы могут только администраторы")
+        path = _group_avatar_path(chat_id)
+        if os.path.exists(path):
+            try:
+                os.remove(path)
+            except OSError as exc:
+                raise HTTPException(500, f"Не удалось удалить аватар группы: {exc}")
+        conn.execute("UPDATE chats SET avatar_ver=avatar_ver+1 WHERE id=?", (chat_id,))
+        members = chat_member_ids(conn, chat_id)
+        packets = [(uid, chat_payload(conn, chat_id, uid)) for uid in members]
+    for uid, packet in packets:
+        if packet:
+            await hub.send(uid, {"type": "chat_upsert", "chat": packet})
+    return {"ok": True, "avatar": None}
+
+
+@app.put("/api/chats/{chat_id}/settings")
+async def set_chat_settings(chat_id: int, data: ChatSettingsIn, user=Depends(current_user)):
+    """Личные настройки чата: закреплён ли он у меня и приходят ли push."""
+    with closing(db()) as conn, conn:
+        member = conn.execute(
+            "SELECT pinned, muted FROM chat_members WHERE chat_id = ? AND user_id = ?",
+            (chat_id, user["id"])).fetchone()
+        if not member:
+            raise HTTPException(403, "Нет доступа к этому чату")
+        pinned = member["pinned"] if data.pinned is None else (1 if data.pinned else 0)
+        muted = member["muted"] if data.muted is None else (1 if data.muted else 0)
+        conn.execute("UPDATE chat_members SET pinned = ?, muted = ? WHERE chat_id = ? AND user_id = ?",
+                     (pinned, muted, chat_id, user["id"]))
+        packet = chat_payload(conn, chat_id, user["id"])
+    if packet:
+        await hub.send(user["id"], {"type": "chat_upsert", "chat": packet})
+    return packet or {"ok": True}
+
+
+def _invite_admin_check(conn: sqlite3.Connection, chat_id: int, user_id: int) -> None:
+    """Ссылкой-приглашением управляют создатель и администраторы группы."""
+    row = conn.execute("SELECT c.type, c.created_by, m.role FROM chats c JOIN chat_members m "
+                       "ON m.chat_id = c.id WHERE c.id = ? AND m.user_id = ?",
+                       (chat_id, user_id)).fetchone()
+    if not row:
+        raise HTTPException(403, "Нет доступа к этому чату")
+    if row["type"] != "group":
+        raise HTTPException(400, "Приглашения есть только у групп")
+    if user_id != row["created_by"] and row["role"] != "admin":
+        raise HTTPException(403, "Приглашать по ссылке могут только администраторы")
+
+
+@app.get("/api/chats/{chat_id}/invite")
+def get_group_invite(chat_id: int, user=Depends(current_user)):
+    with closing(db()) as conn:
+        _invite_admin_check(conn, chat_id, user["id"])
+        inv = conn.execute("SELECT code FROM group_invites WHERE chat_id = ? ORDER BY created_at LIMIT 1",
+                           (chat_id,)).fetchone()
+    return {"code": inv["code"] if inv else None}
+
+
+@app.post("/api/chats/{chat_id}/invite")
+async def create_group_invite(chat_id: int, user=Depends(current_user)):
+    """Одна ссылка на группу: повторный запрос возвращает ту же, пока не отозвана."""
+    with closing(db()) as conn, conn:
+        _invite_admin_check(conn, chat_id, user["id"])
+        inv = conn.execute("SELECT code FROM group_invites WHERE chat_id = ? ORDER BY created_at LIMIT 1",
+                           (chat_id,)).fetchone()
+        if inv:
+            code = inv["code"]
+        else:
+            code = secrets.token_urlsafe(12)
+            conn.execute("INSERT INTO group_invites (code, chat_id, created_by, created_at) VALUES (?,?,?,?)",
+                         (code, chat_id, user["id"], int(time.time())))
+    return {"code": code, "invite": f"/?invite={code}"}
+
+
+@app.delete("/api/chats/{chat_id}/invite")
+def revoke_group_invite(chat_id: int, user=Depends(current_user)):
+    with closing(db()) as conn, conn:
+        _invite_admin_check(conn, chat_id, user["id"])
+        conn.execute("DELETE FROM group_invites WHERE chat_id = ?", (chat_id,))
+    return {"ok": True}
+
+
+def _invite_row(conn: sqlite3.Connection, code: str):
+    return conn.execute(
+        "SELECT i.chat_id, c.title, c.type, c.created_by, c.avatar_ver "
+        "FROM group_invites i JOIN chats c ON c.id = i.chat_id "
+        "WHERE i.code = ? AND c.type = 'group'", (code,)).fetchone()
+
+
+@app.get("/api/invites/{code}")
+def peek_group_invite(code: str, user=Depends(current_user)):
+    """Что за группа за ссылкой — показать до вступления."""
+    with closing(db()) as conn:
+        row = _invite_row(conn, code)
+        if not row:
+            raise HTTPException(404, "Приглашение недействительно или отозвано")
+        count = conn.execute("SELECT COUNT(*) AS c FROM chat_members WHERE chat_id = ?",
+                             (row["chat_id"],)).fetchone()["c"]
+        already = conn.execute("SELECT 1 FROM chat_members WHERE chat_id = ? AND user_id = ?",
+                               (row["chat_id"], user["id"])).fetchone()
+    return {"chat_id": row["chat_id"], "title": row["title"] or "Группа", "members": count,
+            "avatar": group_avatar_url(row["chat_id"], row["avatar_ver"],
+                                       os.path.exists(_group_avatar_path(row["chat_id"]))),
+            "already_member": bool(already)}
+
+
+@app.post("/api/invites/{code}")
+async def join_group_by_invite(code: str, user=Depends(current_user)):
+    now = int(time.time())
+    with closing(db()) as conn, conn:
+        row = _invite_row(conn, code)
+        if not row:
+            raise HTTPException(404, "Приглашение недействительно или отозвано")
+        chat_id = row["chat_id"]
+        already = conn.execute("SELECT 1 FROM chat_members WHERE chat_id = ? AND user_id = ?",
+                               (chat_id, user["id"])).fetchone()
+        if not already:
+            conn.execute("INSERT INTO chat_members (chat_id, user_id, role, joined_at) VALUES (?,?,?,?)",
+                         (chat_id, user["id"], "member", now))
+            # Если чат был скрыт «у себя» — по ссылке он снова появляется в списке.
+            conn.execute("DELETE FROM chat_hidden WHERE chat_id = ? AND user_id = ?", (chat_id, user["id"]))
+        conn.execute(
+            "UPDATE chat_members SET last_read_id = MAX(last_read_id, "
+            "(SELECT COALESCE(MAX(id), 0) FROM messages WHERE chat_id = ?)) "
+            "WHERE chat_id = ? AND user_id = ?", (chat_id, chat_id, user["id"]))
+        members = chat_member_ids(conn, chat_id)
+        packets = [(uid, chat_payload(conn, chat_id, uid)) for uid in members]
+        muted = {r["user_id"] for r in conn.execute(
+            "SELECT user_id FROM chat_members WHERE chat_id = ? AND muted = 1", (chat_id,)).fetchall()}
+        title = row["title"] or "Группа"
+    for uid, packet in packets:
+        if packet:
+            await hub.send(uid, {"type": "chat_upsert", "chat": packet})
+    if not already:
+        targets = [uid for uid in members if uid != user["id"] and uid not in muted]
+        if targets:
+            push_soon(targets, {"title": "Новый участник",
+                                "body": f"{user['display_name']} вступил в группу «{title}»",
+                                "url": f"/?chat={chat_id}", "tag": f"chat-{chat_id}"})
+    chat = next((packet for uid, packet in packets if uid == user["id"] and packet), None)
+    return {"joined": not already, "chat": chat}
+
+
 @app.put("/api/chats/{chat_id}")
 async def rename_group(chat_id: int, data: GroupTitleIn, user=Depends(current_user)):
     title = data.title.strip()
@@ -2335,6 +3038,62 @@ async def add_member(chat_id: int, data: MemberIn, user=Depends(current_user)):
             "body": f"\u00ab{group_title}\u00bb \u2014 {user['display_name']} \u0434\u043e\u0431\u0430\u0432\u0438\u043b \u0442\u0435\u0431\u044f",
             "url": f"/?chat={chat_id}", "tag": f"chat-{chat_id}"})
     return {"ok": True, "already": bool(already)}
+
+
+@app.get("/api/channels")
+def list_channels(user=Depends(current_user)):
+    """Тематические каналы: видно, на что подписан, а на что ещё нет."""
+    me = user["id"]
+    with closing(db()) as conn:
+        rows = conn.execute("SELECT * FROM chats WHERE is_channel = 1 ORDER BY id").fetchall()
+        out = []
+        for row in rows:
+            mine = conn.execute("SELECT muted FROM chat_members WHERE chat_id = ? AND user_id = ?",
+                                (row["id"], me)).fetchone()
+            joined = mine is not None
+            subs = conn.execute(
+                "SELECT COUNT(*) AS c FROM chat_members WHERE chat_id = ? AND user_id IN "
+                "(SELECT id FROM users WHERE is_bot = 0)", (row["id"],)).fetchone()["c"]
+            last = conn.execute("SELECT * FROM messages WHERE chat_id = ? ORDER BY id DESC LIMIT 1",
+                                (row["id"],)).fetchone()
+            last_view = None
+            if last is not None:
+                author = conn.execute("SELECT display_name FROM users WHERE id = ?",
+                                      (last["user_id"],)).fetchone()
+                last_view = {"text": last["text"], "created_at": last["created_at"],
+                             "author_name": author["display_name"] if author else "",
+                             "has_media": bool(last["media_id"])}
+            out.append({
+                "id": row["id"],
+                "title": row["title"],
+                "about": row["channel_about"] or "",
+                "joined": joined,
+                "muted": bool(mine["muted"]) if mine else False,
+                "subscribers": subs,
+                "avatar": group_avatar_url(row["id"], row["avatar_ver"],
+                                           os.path.exists(_group_avatar_path(row["id"]))) or None,
+                "last_message": last_view,
+            })
+    return out
+
+
+@app.post("/api/channels/{chat_id}/subscribe")
+async def subscribe_channel(chat_id: int, user=Depends(current_user)):
+    """Подписаться на канал (или вернуться в него, если отписался)."""
+    now = int(time.time())
+    with closing(db()) as conn, conn:
+        chat = conn.execute("SELECT * FROM chats WHERE id = ? AND is_channel = 1",
+                            (chat_id,)).fetchone()
+        if chat is None:
+            raise HTTPException(404, "Канал не найден")
+        conn.execute(
+            "INSERT OR IGNORE INTO chat_members (chat_id, user_id, role, joined_at) VALUES (?,?,?,?)",
+            (chat_id, user["id"], "member", now))
+    with closing(db()) as conn:
+        payload = chat_payload(conn, chat_id, user["id"])
+    if payload:
+        await hub.send(user["id"], {"type": "chat_upsert", "chat": payload})
+    return payload
 
 
 @app.websocket("/ws")

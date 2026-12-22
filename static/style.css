@@ -940,3 +940,72 @@ input { font: inherit; }
 .search-result small { display:block; color:var(--muted); margin-bottom:3px; }
 .msg.search-hit .bubble { outline:2px solid var(--gold); animation:flash-msg 1.5s ease; }
 @media (max-width:760px) { .chat-tools { gap:2px; } .chat-tool { width:29px; height:29px; } .chat-leave { padding:6px 7px; font-size:9px; } }
+
+
+/* Версия 6.23: закреплённые чаты, «без звука», упоминания @логин */
+.row-title .row-pin { font-size: 11px; margin-right: 4px; }
+.row-time .row-mute { margin-right: 4px; }
+.mention { color: var(--gold-2); font-weight: 600; }
+.mention-me { background: var(--gold-soft); border-radius: 2px; padding: 0 3px; }
+
+/* Версия 6.24: тематические каналы — лента (новости, спорт, мемы) */
+.row-title .row-chan { font-size: 11px; margin-right: 4px; }
+.channel-readonly {
+  padding: 14px 16px calc(16px + env(safe-area-inset-bottom));
+  text-align: center;
+  font-size: 13px;
+  color: var(--muted);
+  letter-spacing: .02em;
+  background: #0f0f13;
+  border-top: 1px solid var(--line);
+}
+
+/* Версия 6.25: уведомления чатов и каналов — колокольчик в шапке чата и в каталоге каналов */
+.chat-tool.off { color: var(--gold-2); border-color: var(--gold-line); background: var(--gold-soft); }
+.chan-mute {
+  flex: 0 0 auto; align-self: center;
+  width: 30px; height: 30px;
+  display: grid; place-items: center;
+  font-size: 15px; line-height: 1;
+  border: 1px solid var(--line); border-radius: 3px;
+  color: var(--muted); cursor: pointer;
+}
+.chan-mute:hover, .chan-mute:focus-visible { color: var(--gold-2); border-color: var(--gold-line); background: var(--gold-soft); }
+.chan-mute.off { color: var(--gold-2); border-color: var(--gold-line); background: var(--gold-soft); }
+
+/* Версия 6.26: ссылки в сообщениях чатов и каналов — кликабельны, открываются в браузере по умолчанию */
+.msg-link, .msg-link:visited {
+  color: var(--gold-2);
+  text-decoration: underline;
+  text-decoration-color: var(--gold-line);
+  text-underline-offset: 2px;
+  word-break: break-all;
+  cursor: pointer;
+}
+.msg-link:hover, .msg-link:focus-visible { color: #fff3c4; text-decoration-color: var(--gold); }
+
+/* Версия 6.27: поиск людей открывается отдельной кнопкой и закрывается нажатием снаружи */
+#btn-search-people.active { color: var(--gold-2); border-color: var(--gold-line); background: var(--gold-soft); }
+.people-search-panel {
+  position: absolute;
+  z-index: 30;
+  top: calc(env(safe-area-inset-top) + 68px);
+  left: 8px;
+  right: 8px;
+  max-width: 520px;
+  background: #101014;
+  border: 1px solid var(--gold-line);
+  border-radius: 4px;
+  box-shadow: 0 16px 42px rgba(0, 0, 0, .78), 0 0 0 1px rgba(0, 0, 0, .7);
+}
+.people-search-panel .search-wrap { padding: 10px; }
+.people-search-panel #search { width: 100%; }
+.people-search-panel .people {
+  display: block;
+  flex: none;
+  max-height: min(56dvh, 420px);
+  overflow-y: auto;
+  padding: 0 4px 8px;
+}
+.people-search-panel .people-note { padding: 9px 12px 5px; }
+

@@ -85,14 +85,15 @@ def main() -> int:
                 m4["text"] == "Смотри" and bool(m4["media"]) and m4["reply_to"]["id"] == m1["id"]))
 
     chats = c.get("/api/chats", headers=ha).json()
-    last = chats[0]["last_message"]
+    last = next(ch for ch in chats if ch["id"] == cid)["last_message"]
     res.append(("последнее сообщение в списке чатов с фото", bool(last["media"]) and last["text"] == "Смотри"))
 
     m5 = c.post(f"/api/chats/{cid}/messages", json={"text": "красиво", "reply_to": m3["id"]}, headers=hb).json()
     res.append(("ответ на фото без подписи цитирует «Фото»", m5["reply_to"]["text"] == "Фото"))
 
     chats = c.get("/api/chats", headers=ha).json()
-    res.append(("в списке чатов видна цитата последнего ответа", chats[0]["last_message"]["reply_to"]["text"] == "Фото"))
+    res.append(("в списке чатов видна цитата последнего ответа",
+                next(ch for ch in chats if ch["id"] == cid)["last_message"]["reply_to"]["text"] == "Фото"))
 
     failed = 0
     for name, ok in res:

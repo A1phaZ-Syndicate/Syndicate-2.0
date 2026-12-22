@@ -146,6 +146,24 @@ public class MainActivity extends Activity {
         public void saveFile(String url, String name) {
             runOnUiThread(() -> saveToDownloads(url, name));
         }
+
+        /**
+         * Ссылка из сообщения (чат или канал): открыть в браузере по умолчанию, а не внутри приложения.
+         * Интерфейс зовёт SyndicateAndroid.openExternal(https://…).
+         */
+        @JavascriptInterface
+        public void openExternal(String url) {
+            if (url == null) return;
+            final String raw = url.trim();
+            if (!raw.startsWith("http://") && !raw.startsWith("https://")) return;
+            runOnUiThread(() -> {
+                try {
+                    startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(raw)));
+                } catch (Exception exc) {
+                    Toast.makeText(MainActivity.this, "Не нашлось браузера, чтобы открыть ссылку", Toast.LENGTH_SHORT).show();
+                }
+            });
+        }
     }
 
     // ------------------------------------------------------------- сохранение файлов

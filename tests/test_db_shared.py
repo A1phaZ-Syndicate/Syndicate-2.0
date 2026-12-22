@@ -16,6 +16,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TMP = tempfile.mkdtemp(prefix="syndicate-db-")
 os.environ["DB_PATH"] = os.path.join(TMP, "test.db")
 os.environ["SECRET_KEY"] = "test-key"
+os.environ["FEED_ENABLED"] = "0"
 
 spec = importlib.util.spec_from_file_location("server", os.path.join(ROOT, "server.py"))
 srv = importlib.util.module_from_spec(spec)
@@ -59,7 +60,7 @@ def main() -> int:
 
     def worker():
         other["conn"] = srv.db()
-        other["users"] = other["conn"].execute("SELECT COUNT(*) AS c FROM users").fetchone()["c"]
+        other["users"] = other["conn"].execute("SELECT COUNT(*) AS c FROM users WHERE is_bot = 0").fetchone()["c"]
 
     t = threading.Thread(target=worker)
     t.start()
@@ -84,7 +85,7 @@ def main() -> int:
         info = client.get("/healthz").json()
     res.append(("healthz: есть поле journal", info.get("journal") in ("wal", "memory", "delete", "truncate", "persist")))
     res.append(("healthz: есть поле db_ms (число)", isinstance(info.get("db_ms"), int)))
-    res.append(("healthz: web — 6.21", info.get("web") == "6.21"))
+    res.append(("healthz: web — 6.27", info.get("web") == "6.27"))
 
     failed = [r for r in res if not r[1]]
     for name, good in res:

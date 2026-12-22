@@ -3,7 +3,7 @@
   "use strict";
 
   const $ = (sel) => document.querySelector(sel);
-  const APP_VERSION = "6.21";
+  const APP_VERSION = "6.27";
   window.__syndicateVersion = APP_VERSION;
 
   // Страница могла прийти из старого кеша (service worker отдаёт её из кеша) и
@@ -226,8 +226,46 @@
   const otherMembers = (chat) => chat.members.filter((m) => m.id !== state.me.id);
   const otherMember = (chat) => otherMembers(chat)[0] || null;
 
+  const plural = (n, one, few, many) => {
+    const m10 = n % 10, m100 = n % 100;
+    if (m10 === 1 && m100 !== 11) return one;
+    if (m10 >= 2 && m10 <= 4 && (m100 < 10 || m100 >= 20)) return few;
+    return many;
+  };
+
+  // Канал — это группа, в которой писать могут только администраторы.
+  const channelAdmin = (chat) => !!chat && (chat.created_by === state.me.id || chat.my_role === "admin");
+  const canManageGroup = (chat) => !!chat && chat.type === "group" && (!chat.is_channel || channelAdmin(chat));
+
+  function refreshChannelUi(chat) {
+    const readOnly = !!(chat && chat.is_channel && !channelAdmin(chat));
+    document.querySelector(".composer")?.classList.toggle("hidden", readOnly);
+    const note = $("#channel-readonly");
+    if (note) note.classList.toggle("hidden", !readOnly);
+    const leave = $("#btn-leave-chat");
+    if (leave) leave.textContent = chat && chat.is_channel ? "Отписаться" : "Покинуть";
+  }
+
+  // Колокольчик в шапке чата: 🔔 уведомления включены, 🔕 — отключены.
+  function paintChatMute(chat) {
+    const bell = $("#btn-chat-mute");
+    if (!bell) return;
+    const muted = !!(chat && chat.muted);
+    const what = chat && chat.is_channel ? "канала" : "чата";
+    bell.textContent = muted ? "🔕" : "🔔";
+    bell.title = muted ? `Включить уведомления ${what}` : `Отключить уведомления ${what}`;
+    bell.setAttribute("aria-label", muted ? "Уведомления отключены" : "Уведомления включены");
+    bell.classList.toggle("off", muted);
+  }
+
   const chatSubtitle = (chat) => {
-    if (chat.type === "group") return chat.members.length + " участников";
+    if (chat.type === "group") {
+      if (chat.is_channel) {
+        return "канал · " + chat.members.length + " " +
+          plural(chat.members.length, "подписчик", "подписчика", "подписчиков");
+      }
+      return chat.members.length + " участников";
+    }
     const other = otherMember(chat);
     if (!other) return "";
     if (other.online) return "в сети";
@@ -296,6 +334,41 @@
     paintAvatar($("#me-avatar"), me.avatar_color, me.display_name, me.avatar);
   }
 
+  // Ссылка вида /?invite=КОД: показать группу, спросить и вступить. Работает и после входа.
+  let inviteBusy = false;
+  async function handleInvite() {
+    if (inviteBusy || !state.token || !state.me) return;
+    const params = new URLSearchParams(location.search);
+    const code = params.get("invite");
+    if (!code) return;
+    inviteBusy = true;
+    const clearParam = () => {
+      params.delete("invite");
+      const qs = params.toString();
+      try { history.replaceState(null, "", location.pathname + (qs ? "?" + qs : "") + location.hash); } catch (_) {}
+    };
+    try {
+      const info = await api(`/api/invites/${encodeURIComponent(code)}`);
+      clearParam();
+      if (info.already_member) {
+        await reloadChats();
+        openChat(info.chat_id);
+        toast("Вы уже в группе «" + info.title + "»");
+        return;
+      }
+      if (!window.confirm(`Вступить в группу «${info.title}»? Участников: ${info.members}`)) return;
+      const joined = await api(`/api/invites/${encodeURIComponent(code)}`, { method: "POST" });
+      await reloadChats();
+      if (joined && joined.chat) openChat(joined.chat.id);
+      toast("Вы вступили в группу «" + ((joined && joined.chat && joined.chat.title) || info.title) + "»");
+    } catch (ex) {
+      clearParam();
+      toast(ex.message || "Приглашение недействительно", "error");
+    } finally {
+      inviteBusy = false;
+    }
+  }
+
   async function boot() {
     // 1. Мгновенно показываем то, что уже есть на устройстве (прошлый запуск или прошлый вход).
     if (!state.me) state.me = cacheGet(K.me);
@@ -328,6 +401,7 @@
     } else {
       paintNotify("off");
     }
+    handleInvite().catch(() => {});
   }
 
   function paintAvatar(el, color, name, url) {
@@ -361,6 +435,7 @@
   function renderChatList() {
     const list = $("#chat-list");
     const sorted = [...state.chats].sort((a, b) => {
+      if (!!a.pinned !== !!b.pinned) return a.pinned ? -1 : 1;
       const ta = a.last_message ? a.last_message.created_at : a.created_at;
       const tb = b.last_message ? b.last_message.created_at : b.created_at;
       return tb - ta;
@@ -374,14 +449,17 @@
     for (const chat of sorted) {
       const row = document.createElement("div");
       row.className = "row" + (chat.id === state.activeId ? " active" : "") +
-        (chat.unread ? " unread" : "");
+        (chat.unread ? " unread" : "") + (chat.pinned ? " pinned" : "") +
+        (chat.muted ? " muted" : "");
       const last = chat.last_message;
       const title = chat.type === "direct"
         ? (otherMember(chat)?.display_name || "Чат")
         : chat.title;
       const other = chat.type === "direct" ? otherMember(chat) : null;
       const color = other ? (other.avatar_color || "#527da3") : "#5e8bb5";
-      const avHtml = avatarTag(other, title, color);
+      const avHtml = avatarTag(other || (chat.type === "group" ? {
+        display_name: title, avatar_color: color, avatar: chat.avatar
+      } : null), title, color);
       const preview = last
         ? (last.user_id === state.me.id
             ? "Ты: "
@@ -396,8 +474,8 @@
         </div>
         <div class="row-body">
           <div class="row-top">
-            <div class="row-title">${esc(title)}</div>
-            <div class="row-time">${last ? listTime(last.created_at) : ""}</div>
+            <div class="row-title">${chat.pinned ? '<span class="row-pin" title="Закреплён">📌</span>' : ""}${chat.is_channel ? '<span class="row-chan" title="Канал">📢</span>' : ""}${esc(title)}</div>
+            <div class="row-time">${chat.muted ? '<span class="row-mute" title="Без звука">🔕</span>' : ""}${last ? listTime(last.created_at) : ""}</div>
           </div>
           <div class="row-top">
             <div class="row-sub">${esc(preview).slice(0, 120)}</div>
@@ -435,32 +513,85 @@
   let searchTimer = null;
   let peopleSeq = 0;
 
-  // Пока поле пустое — показываем ВСЕХ, кто зарегистрирован: человека можно
-  // найти по имени, не зная логина. Как только печатают — ищем по каждому
-  // слову в имени и логине (регистр и «ё» не важны).
+  function closePeopleSearch() {
+    clearTimeout(searchTimer);
+    searchTimer = null;
+    peopleSeq++; // отменяем запоздавший ответ предыдущего запроса
+    const panel = $("#people-search-panel");
+    const input = $("#search");
+    const results = $("#people");
+    const button = $("#btn-search-people");
+    if (input) input.value = "";
+    if (results) { results.innerHTML = ""; results.classList.add("hidden"); }
+    if (panel) panel.classList.add("hidden");
+    if (button) {
+      button.setAttribute("aria-expanded", "false");
+      button.classList.remove("active");
+    }
+  }
+
+  function openPeopleSearch() {
+    const panel = $("#people-search-panel");
+    const input = $("#search");
+    const button = $("#btn-search-people");
+    if (!panel || !input) return;
+    panel.classList.remove("hidden");
+    button?.setAttribute("aria-expanded", "true");
+    button?.classList.add("active");
+    input.focus();
+  }
+
   async function loadPeople(q) {
+    const query = String(q || "").trim();
+    if (!query || $("#people-search-panel").classList.contains("hidden")) return;
     const seq = ++peopleSeq;
     try {
-      const people = await api("/api/users?q=" + encodeURIComponent(q || ""));
-      if (seq !== peopleSeq) return;
+      const people = await api("/api/users?q=" + encodeURIComponent(query));
+      if (seq !== peopleSeq || $("#people-search-panel").classList.contains("hidden") ||
+          $("#search").value.trim() !== query) return;
       state.people = people;
-      renderPeople(people, q || "");
-    } catch (err) { console.error(err); }
+      renderPeople(people, query);
+    } catch (err) {
+      if (seq === peopleSeq) console.error(err);
+    }
   }
 
   function onSearchInput() {
     const q = $("#search").value.trim();
     clearTimeout(searchTimer);
-    if (!q) { loadPeople(""); return; }
+    peopleSeq++;
+    const results = $("#people");
+    if (!q) {
+      results.innerHTML = "";
+      results.classList.add("hidden");
+      return; // пустой запрос не должен раскрывать список всех аккаунтов
+    }
+    results.classList.remove("hidden");
+    results.innerHTML = '<div class="people-note">Ищем…</div>';
     searchTimer = setTimeout(() => loadPeople(q), 220);
   }
-  $("#search").addEventListener("input", onSearchInput);
-  $("#search").addEventListener("focus", () => {
-    if (!$("#search").value.trim()) loadPeople("");
+
+  $("#btn-search-people")?.addEventListener("click", () => {
+    if ($("#people-search-panel").classList.contains("hidden")) openPeopleSearch();
+    else closePeopleSearch();
+  });
+  $("#search")?.addEventListener("input", onSearchInput);
+  $("#search")?.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") { e.preventDefault(); closePeopleSearch(); $("#btn-search-people")?.focus(); }
+  });
+
+  // Закрываем окно поиска по нажатию/тапу на любое место за его пределами.
+  document.addEventListener("pointerdown", (e) => {
+    const panel = $("#people-search-panel");
+    const button = $("#btn-search-people");
+    if (!panel || panel.classList.contains("hidden")) return;
+    if (panel.contains(e.target) || button?.contains(e.target)) return;
+    closePeopleSearch();
   });
 
   function renderPeople(people, query) {
     const box = $("#people");
+    if (!String(query || "").trim()) { box.innerHTML = ""; box.classList.add("hidden"); return; }
     box.classList.remove("hidden");
     box.innerHTML = "";
     const note = document.createElement("div");
@@ -494,8 +625,7 @@
       row.addEventListener("click", async () => {
         const chat = await api("/api/chats/direct/" + p.id, { method: "POST" });
         upsertChat(chat);
-        $("#search").value = "";
-        box.classList.add("hidden");
+        closePeopleSearch();
         openChat(chat.id);
       });
       box.appendChild(row);
@@ -518,9 +648,12 @@
     $("#chat-title").textContent = title;
     const headPeer = chat.type === "direct" ? otherMember(chat) : null;
     paintAvatar($("#chat-avatar"),
-      headPeer ? headPeer.avatar_color : "#5e8bb5", title, headPeer ? headPeer.avatar : null);
+      headPeer ? headPeer.avatar_color : "#5e8bb5", title,
+      headPeer ? headPeer.avatar : (chat.type === "group" ? chat.avatar : null));
     $("#chat-subtitle").textContent = chatSubtitle(chat);
-    $("#btn-group-manage").classList.toggle("hidden", chat.type !== "group");
+    $("#btn-group-manage").classList.toggle("hidden", !canManageGroup(chat));
+    refreshChannelUi(chat);
+    paintChatMute(chat);
     renderPinnedBar(chat);
     const typingEl = $("#typing");
     if (typingEl) typingEl.innerHTML = "";
@@ -737,6 +870,63 @@
     return `/api/media/${encodeURIComponent(id)}?token=${encodeURIComponent(state.token || "")}`;
   }
 
+  // «@логин» в тексте: подсвечиваем в пузыре; своё упоминание — отдельным фоном.
+  const MENTION_SRC = "(^|[^\\w@])@([A-Za-z0-9_.-]{2,32})";
+
+  // Ссылки в сообщениях чатов и каналов: http(s)://… и www.… становятся <a> и открываются в браузере по умолчанию.
+  // Хвостовая пунктуация (точка, запятая, закрывающая скобка без пары) в ссылку не входит.
+  const LINK_SRC = "(?:https?:\\/\\/|www\\.)[^\\s<>\"']+";
+  const LINK_TAIL = ".,;:!?…»”\"'";
+  function trimLink(raw) {
+    let url = String(raw || "");
+    for (;;) {
+      const last = url.slice(-1);
+      if (last && LINK_TAIL.includes(last)) { url = url.slice(0, -1); continue; }
+      if (last === ")") {
+        const open = (url.match(/\(/g) || []).length;
+        const close = (url.match(/\)/g) || []).length;
+        if (close > open) { url = url.slice(0, -1); continue; }
+      }
+      if (last === "]" && !url.includes("[")) { url = url.slice(0, -1); continue; }
+      break;
+    }
+    return url;
+  }
+  function isValidLink(url) {
+    if (/^https?:\/\/[^\s/?#]+/i.test(url)) return true; // есть хост: https://example.com/…
+    return /^www\.[^\s/?#]+\.[^\s/?#]+/i.test(url); // www.example.com/…
+  }
+  function mentionHtml(chunk) {
+    const me = String((state.me && state.me.username) || "").toLowerCase();
+    return esc(chunk).replace(new RegExp(MENTION_SRC, "g"), (all, pre, name) => {
+      const mine = me && name.toLowerCase() === me;
+      return `${pre}<span class="mention${mine ? " mention-me" : ""}">@${name}</span>`;
+    });
+  }
+  function highlightMentions(text) {
+    const src = String(text || "");
+    const re = new RegExp(LINK_SRC, "gi");
+    let out = "", pos = 0, m;
+    while ((m = re.exec(src))) {
+      const url = trimLink(m[0]);
+      if (!isValidLink(url)) continue; // не ссылка — останется обычным текстом
+      out += mentionHtml(src.slice(pos, m.index));
+      const href = /^www\./i.test(url) ? "https://" + url : url;
+      out += `<a class="msg-link" href="${esc(href)}" target="_blank" rel="noopener noreferrer nofollow">${esc(url)}</a>`;
+      pos = m.index + url.length;
+      re.lastIndex = pos;
+    }
+    return out + mentionHtml(src.slice(pos));
+  }
+  function mentionsMe(text) {
+    const me = String((state.me && state.me.username) || "").toLowerCase();
+    if (!me || !text) return false;
+    const re = new RegExp(MENTION_SRC, "g");
+    let m;
+    while ((m = re.exec(text))) { if (m[2].toLowerCase() === me) return true; }
+    return false;
+  }
+
   function bubble(m, cont) {
     const own = m.user_id === state.me.id;
     const wrap = document.createElement("div");
@@ -777,7 +967,7 @@
         (m.media.width ? ` width="${Number(m.media.width)}" height="${Number(m.media.height)}"` : "") +
         `></div>`;
     }
-    if (m.text) html += `<span class="text">${esc(m.text)}</span>`;
+    if (m.text) html += `<span class="text">${highlightMentions(m.text)}</span>`;
     if (m.reactions && m.reactions.length) {
       html += `<div class="reaction-list">` + m.reactions.map((r) =>
         `<button type="button" class="reaction-pill${(r.users || []).includes(state.me.id) ? " mine" : ""}" data-emoji="${esc(r.emoji)}" title="${Number(r.count)} реакций">${esc(r.emoji)} ${Number(r.count)}</button>`).join("") + `</div>`;
@@ -901,7 +1091,7 @@
     let timer = null;
     const cancel = () => { clearTimeout(timer); timer = null; };
     const skip = (target) => target && target.closest &&
-      target.closest(".quote, .photo img, .reply-btn, .file-card");
+      target.closest(".quote, .photo img, .reply-btn, .file-card, .msg-link");
     el.addEventListener("touchstart", (e) => {
       if (skip(e.target)) return;
       cancel();
@@ -1019,12 +1209,44 @@
     const chat = state.chats.find((c) => c.id === state.activeId);
     if (!chat || chat.type !== "group") return;
     const admin = chat.created_by === state.me.id || chat.my_role === "admin";
-    const actions = admin ? "1 — переименовать\n2 — добавить участника\n3 — удалить участника\n4 — права администратора" : "1 — список участников";
+    const actions = admin ? "1 — переименовать\n2 — добавить участника\n3 — удалить участника\n4 — права администратора\n5 — выбрать/сменить аватар\n6 — убрать аватар\n7 — ссылка-приглашение\n8 — отозвать ссылку-приглашение" : "1 — список участников";
     const choice = window.prompt(`Группа «${chat.title}»\nУчастники: ${chat.members.map((m) => m.display_name + (m.role === "admin" ? " (админ)" : "")).join(", ")}\n\n${actions}`);
     if (choice === null) return;
     try {
       if (!admin) return;
-      if (choice.trim() === "1") {
+      if (choice.trim() === "7") {
+        const inv = await api(`/api/chats/${chat.id}/invite`, { method: "POST" });
+        const link = `${location.origin}/?invite=${encodeURIComponent(inv.code)}`;
+        let copied = false;
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(link);
+            copied = true;
+          }
+        } catch (_) {}
+        window.prompt(copied
+          ? "Ссылка-приглашение скопирована. Вступить по ней может любой зарегистрированный:"
+          : "Ссылка-приглашение в группу:", link);
+        return;
+      } else if (choice.trim() === "8") {
+        if (!window.confirm("Отозвать ссылку-приглашение? Старые ссылки перестанут работать.")) return;
+        await api(`/api/chats/${chat.id}/invite`, { method: "DELETE" });
+        toast("Ссылка-приглашение отозвана");
+        return;
+      } else if (choice.trim() === "5") {
+        groupAvatarInput.dataset.chatId = String(chat.id);
+        groupAvatarInput.click();
+        return;
+      } else if (choice.trim() === "6") {
+        if (!chat.avatar) { toast("У группы пока нет аватара"); return; }
+        if (window.confirm("Убрать аватар группы?")) {
+          await api(`/api/chats/${chat.id}/avatar`, { method:"DELETE" });
+          await reloadChats();
+          const fresh = state.chats.find((c) => c.id === chat.id);
+          if (fresh) openChat(fresh.id);
+        }
+        return;
+      } else if (choice.trim() === "1") {
         const title = window.prompt("Новое название группы:", chat.title);
         if (title && title.trim()) await api(`/api/chats/${chat.id}`, { method:"PUT", body:{title:title.trim()} });
       } else if (choice.trim() === "2") {
@@ -1052,6 +1274,79 @@
     } catch(ex) { toast(ex.message,"error"); }
   }
   $("#btn-group-manage")?.addEventListener("click", manageGroup);
+
+  /* ---- каталог тематических каналов: 📢 в шапке ---- */
+
+  function openChannelsModal() {
+    const modal = $("#channels-modal");
+    const list = $("#channels-list");
+    if (!modal || !list) return;
+    list.innerHTML = '<div class="empty-state" style="font-size:13px">Загружаем…</div>';
+    modal.classList.remove("hidden");
+    api("/api/channels").then((items) => {
+      list.innerHTML = "";
+      if (!items.length) {
+        list.innerHTML = '<div class="empty-state" style="font-size:13px">Каналов пока нет</div>';
+        return;
+      }
+      for (const ch of items) {
+        const row = document.createElement("div");
+        row.className = "row";
+        const m = !!ch.muted;
+        row.innerHTML = `
+          <div class="avatar-wrap">${avatarTag(null, ch.title, "#5e8bb5")}</div>
+          <div class="row-body">
+            <div class="row-top">
+              <div class="row-title">${esc(ch.title)}${m ? '<span class="row-mute" title="Без звука">🔕</span>' : ""}</div>
+              <div class="row-time">${ch.joined ? "подписан" : "подписаться"}</div>
+            </div>
+            <div class="row-sub">${esc(ch.about || "")}</div>
+          </div>${ch.joined ? `<button type="button" class="chan-mute${m ? " off" : ""}" title="${m ? "Включить уведомления канала" : "Отключить уведомления канала"}" aria-label="Уведомления канала">${m ? "🔕" : "🔔"}</button>` : ""}`;
+        const bell = row.querySelector(".chan-mute");
+        if (bell) {
+          bell.addEventListener("click", async (e) => {
+            e.stopPropagation();
+            try {
+              const fresh = await api(`/api/chats/${ch.id}/settings`, { method: "PUT", body: { muted: !ch.muted } });
+              ch.muted = fresh && typeof fresh.muted === "boolean" ? fresh.muted : !ch.muted;
+              if (fresh && fresh.id) upsertChat(fresh);
+              else {
+                const known = state.chats.find((c) => c.id === ch.id);
+                if (known) known.muted = ch.muted;
+              }
+              bell.textContent = ch.muted ? "🔕" : "🔔";
+              bell.classList.toggle("off", ch.muted);
+              bell.title = ch.muted ? "Включить уведомления канала" : "Отключить уведомления канала";
+              renderChatList();
+              if (state.activeId === ch.id) paintChatMute(state.chats.find((c) => c.id === ch.id));
+              toast(ch.muted ? "Уведомления канала отключены" : "Уведомления канала включены");
+            } catch (ex) {
+              toast(ex.message || "Не получилось изменить уведомления");
+            }
+          });
+        }
+        row.addEventListener("click", async () => {
+          try {
+            if (!ch.joined) await api(`/api/channels/${ch.id}/subscribe`, { method: "POST" });
+            modal.classList.add("hidden");
+            await reloadChats();
+            openChat(ch.id);
+          } catch (ex) {
+            toast(ex.message || "Не получилось открыть канал");
+          }
+        });
+        list.appendChild(row);
+      }
+    }).catch(() => {
+      list.innerHTML = '<div class="empty-state" style="font-size:13px">Не получилось загрузить каналы</div>';
+    });
+  }
+
+  $("#btn-channels")?.addEventListener("click", openChannelsModal);
+  $("#channels-close")?.addEventListener("click", () => $("#channels-modal")?.classList.add("hidden"));
+  $("#channels-modal")?.addEventListener("click", (e) => {
+    if (e.target.id === "channels-modal") e.target.classList.add("hidden");
+  });
 
   /* ---- удаление сообщения: у себя или у всех (у собеседника) ---- */
 
@@ -1161,6 +1456,10 @@
     // «Покинуть группу» — только у групп: в личном чате то же самое делает «Удалить только у меня».
     const leaveBtn = sheet.querySelector('[data-chat-act="leave"]');
     if (leaveBtn) leaveBtn.classList.toggle("hidden", direct);
+    const pinBtn = sheet.querySelector('[data-chat-act="pin"]');
+    if (pinBtn) pinBtn.textContent = chat.pinned ? "📌 Открепить чат" : "📌 Закрепить чат";
+    const muteBtn = sheet.querySelector('[data-chat-act="mute"]');
+    if (muteBtn) muteBtn.textContent = chat.muted ? "🔔 Включить звук" : "🔕 Отключить звук";
     sheet.classList.remove("hidden");
   }
 
@@ -1168,6 +1467,26 @@
     $("#chat-actions")?.classList.add("hidden");
     chatActionTarget = null;
   }
+
+  async function setChatSetting(chat, patch) {
+    try {
+      const fresh = await api(`/api/chats/${chat.id}/settings`, { method: "PUT", body: patch });
+      if (fresh && fresh.id) upsertChat(fresh);
+      else Object.assign(chat, patch);
+      const current = state.chats.find((c) => c.id === chat.id) || chat;
+      renderChatList();
+      if (state.activeId === chat.id) paintChatMute(current);
+      const what = current.is_channel ? "канала" : "чата";
+      if (patch.pinned !== undefined) toast(patch.pinned ? "Чат закреплён" : "Чат откреплён");
+      else toast(patch.muted ? `Уведомления ${what} отключены` : `Уведомления ${what} включены`);
+    } catch (ex) { toast(ex.message, "error"); }
+  }
+
+  // Колокольчик в шапке открытого чата/канала: вкл/выкл уведомления одним нажатием.
+  $("#btn-chat-mute")?.addEventListener("click", () => {
+    const chat = state.chats.find((c) => c.id === state.activeId);
+    if (chat) setChatSetting(chat, { muted: !chat.muted });
+  });
 
   $("#chat-actions")?.addEventListener("click", (e) => {
     if (e.target.id === "chat-actions") { closeChatActions(); return; }
@@ -1179,6 +1498,8 @@
     if (act === "delete-me") deleteChat(chat, "me");
     else if (act === "delete-all") deleteChat(chat, "all");
     else if (act === "leave") openLeaveChat(chat);
+    else if (act === "pin") setChatSetting(chat, { pinned: !chat.pinned });
+    else if (act === "mute") setChatSetting(chat, { muted: !chat.muted });
   });
 
   // Вернуться из чата к списку чатов (как кнопка «Назад»). true — чат был открыт и закрыт.
@@ -1239,9 +1560,12 @@
     const group = chat.type === "group";
     const name = group ? (chat.title || "Группа") : (otherMember(chat)?.display_name || "Чат");
     const title = $("#leave-chat-title");
-    if (title) title.textContent = group ? `Покинуть группу «${name}»?` : `Покинуть чат с «${name}»?`;
+    const channel = !!chat.is_channel;
+    if (title) title.textContent = channel ? `Отписаться от канала «${name}»?` : group ? `Покинуть группу «${name}»?` : `Покинуть чат с «${name}»?`;
     const sub = $("#leave-chat-sub");
-    if (sub) sub.textContent = group
+    if (sub) sub.textContent = channel
+      ? "Посты канала больше не будут приходить. Вернуться можно через «📢» в шапке — там все каналы."
+      : group
       ? "Ты выйдешь из участников группы и перестанешь получать её сообщения. Вернуться можно, только если тебя снова добавят в группу."
       : "Личный чат исчезнет у тебя. Переписка у собеседника останется; если он напишет снова — чат вернётся.";
     sheet.classList.remove("hidden");
@@ -1260,7 +1584,7 @@
       try { localStorage.removeItem(K.msgs(chat.id)); localStorage.removeItem(K.pos(chat.id)); } catch (_) {}
       if (state.activeId === chat.id) showEmptyPane();
       renderChatList();
-      toast(chat.type === "group" ? "Группа покинута" : "Чат удалён у тебя");
+      toast(chat.is_channel ? "Отписались от канала" : chat.type === "group" ? "Группа покинута" : "Чат удалён у тебя");
     } catch (err) {
       toast(err.message || "Не удалось покинуть чат");
     }
@@ -1619,7 +1943,13 @@
       const chat = state.chats.find((c) => c.id === msg.chat_id);
       const isActive = state.activeId === msg.chat_id;
       if (msg.user_id !== state.me.id) {
-        notifyIncoming(chat ? chat.title : msg.author_name, msgPreview(msg) || "Сообщение");
+        const mentioned = mentionsMe(msg.text);
+        if (mentioned) {
+          notifyIncoming("Вас упомянули",
+            (chat ? chat.title + ": " : "") + (msgPreview(msg) || "Сообщение"));
+        } else if (!chat || !chat.muted) {
+          notifyIncoming(chat ? chat.title : msg.author_name, msgPreview(msg) || "Сообщение");
+        }
       }
       if (chat) {
         chat.last_message = msg;
@@ -1658,7 +1988,12 @@
         const title = data.chat.type === "direct" ? (otherMember(data.chat)?.display_name || "Чат") : data.chat.title;
         $("#chat-title").textContent = title;
         $("#chat-subtitle").textContent = chatSubtitle(data.chat);
-        $("#btn-group-manage").classList.toggle("hidden", data.chat.type !== "group");
+        const peer = data.chat.type === "direct" ? otherMember(data.chat) : null;
+        paintAvatar($("#chat-avatar"), peer ? peer.avatar_color : "#5e8bb5",
+          peer ? peer.display_name : data.chat.title, peer ? peer.avatar : data.chat.avatar);
+        $("#btn-group-manage").classList.toggle("hidden", !canManageGroup(data.chat));
+        refreshChannelUi(data.chat);
+        paintChatMute(data.chat);
         renderPinnedBar(data.chat);
       }
       renderChatList();
@@ -1711,6 +2046,29 @@
 
   /* Фото профиля. Клик по своему аватару открывает выбор файла, картинка
      обрезается в квадрат 256×256 и уходит на сервер. */
+  const groupAvatarInput = document.createElement("input");
+  groupAvatarInput.type = "file";
+  groupAvatarInput.accept = "image/*";
+  groupAvatarInput.style.display = "none";
+  document.body.appendChild(groupAvatarInput);
+  groupAvatarInput.addEventListener("change", async () => {
+    const file = groupAvatarInput.files && groupAvatarInput.files[0];
+    const chatId = Number(groupAvatarInput.dataset.chatId);
+    groupAvatarInput.value = "";
+    delete groupAvatarInput.dataset.chatId;
+    if (!file || !chatId) return;
+    try {
+      const image = await resizeAvatarFile(file);
+      await api(`/api/chats/${chatId}/avatar`, { method:"POST", body:{image} });
+      await reloadChats();
+      const fresh = state.chats.find((c) => c.id === chatId);
+      if (fresh) openChat(fresh.id);
+      toast("Аватар группы обновлён");
+    } catch (err) {
+      toast(err.message || "Не удалось загрузить аватар группы", "error");
+    }
+  });
+
   const avatarInput = document.createElement("input");
   avatarInput.type = "file";
   avatarInput.accept = "image/*";
@@ -2303,6 +2661,25 @@
     if (shown("#attach-menu")) { $("#attach-menu").classList.add("hidden"); return true; }
     return closeChat(); // false — чат не открыт, предыдущего окна нет
   };
+
+  // Ссылки в сообщениях: в браузере открываются новой вкладкой (target="_blank" у <a>),
+  // в Android-приложении — в браузере по умолчанию через мост SyndicateAndroid.openExternal.
+  function openMessageLink(e, a) {
+    const href = String(a.getAttribute("href") || "");
+    if (!/^https?:\/\//i.test(href)) { e.preventDefault(); return; }
+    if (!androidApp) return; // обычный браузер: сработает сама ссылка
+    e.preventDefault();
+    e.stopPropagation();
+    try {
+      if (typeof androidApp.openExternal === "function") { androidApp.openExternal(href); return; }
+    } catch (_) {}
+    // Старый APK без моста: обычный переход — WebViewClient откроет чужую ссылку в браузере.
+    window.location.href = href;
+  }
+  document.addEventListener("click", (e) => {
+    const a = e.target && e.target.closest ? e.target.closest("a.msg-link") : null;
+    if (a) openMessageLink(e, a);
+  });
 
   window.addEventListener("online", () => {
     if (state.token) bootWithRetry();
