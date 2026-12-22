@@ -148,6 +148,15 @@ public class MainActivity extends Activity {
         }
 
         /**
+         * Счётчик непрочитанных на иконке приложения (интерфейс 6.28):
+         * SyndicateAndroid.setBadge(n). 0 — убрать счётчик.
+         */
+        @JavascriptInterface
+        public void setBadge(int count) {
+            Notifications.setBadge(MainActivity.this, count);
+        }
+
+        /**
          * Ссылка из сообщения (чат или канал): открыть в браузере по умолчанию, а не внутри приложения.
          * Интерфейс зовёт SyndicateAndroid.openExternal(https://…).
          */
@@ -710,6 +719,9 @@ public class MainActivity extends Activity {
         settings.setLoadWithOverviewMode(true);
         settings.setSupportZoom(false);
         settings.setBuiltInZoomControls(false);
+        // 6.42: системный «Размер шрифта» Android больше не раздувает вёрстку до вылезания за экран —
+        // масштаб текста в приложении свой (Настройки отображения → Размер текста).
+        settings.setTextZoom(100);
         settings.setCacheMode(WebSettings.LOAD_DEFAULT);
 
         CookieManager cookies = CookieManager.getInstance();

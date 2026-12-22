@@ -17,6 +17,12 @@
       if (mime === "image/png") return ".png";
       if (mime === "image/webp") return ".webp";
       if (mime === "image/jpeg") return ".jpg";
+      if (mime === "image/gif") return ".gif";
+      // 6.38: видео тоже сохраняем со своим расширением.
+      if (mime === "video/mp4") return ".mp4";
+      if (mime === "video/webm") return ".webm";
+      if (mime === "video/quicktime") return ".mov";
+      if (mime === "video/ogg") return ".ogv";
       return "";
     }
 
@@ -26,7 +32,8 @@
       const d = new Date();
       const pad = (x) => String(x).padStart(2, "0");
       const stamp = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}`;
-      return `photo_${stamp}${mediaExt(media && media.mime)}`;
+      const base = media && media.kind === "video" ? "video_" : "photo_";
+      return `${base}${stamp}${mediaExt(media && media.mime)}`;
     }
 
     function mediaDownloadUrl(id) {

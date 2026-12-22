@@ -12,7 +12,18 @@
 <meta name="apple-mobile-web-app-title" content="Синдикат">
 <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
 <link rel="icon" href="/static/icons/icon-32.png">
-<link rel="stylesheet" href="/static/style.css?v=6.28">
+<link rel="stylesheet" href="/static/style.css?v=6.42">
+<script>
+/* 6.40: тема оформления применяется до первой отрисовки — без мигания «чужой» палитрой */
+(function () {
+  try {
+    var s = JSON.parse(localStorage.getItem("syndicate_settings") || "{}");
+    if (s && ["brutal", "femme", "youth", "boss"].indexOf(s.theme) >= 0) {
+      document.documentElement.setAttribute("data-theme", s.theme);
+    }
+  } catch (_) {}
+})();
+</script>
 </head>
 <body>
 
@@ -69,6 +80,8 @@
             <path d="M18.3 2.8v5.2M15.7 5.4h5.2"></path>
           </svg>
         </button>
+        <button id="btn-admin" type="button" title="Администрирование" aria-label="Администрирование"
+                aria-expanded="false" aria-controls="admin-panel" class="hidden">♛</button>
         <button id="btn-logout" type="button" title="Выйти" aria-label="Выйти">⌫</button>
       </div>
     </header>
@@ -105,6 +118,24 @@
         <label class="settings-opt"><input type="radio" name="text-size" value="xlarge"> Очень крупный</label>
       </fieldset>
       <label class="settings-opt settings-check"><input type="checkbox" id="settings-compact"> Плотный список чатов</label>
+      <fieldset class="settings-group settings-themes">
+        <legend>Тема оформления</legend>
+        <div class="theme-hint">Одна тема «Синдикат» — четыре характера: палитра, иконки и фон под сообщениями.</div>
+        <label class="settings-opt theme-opt"><input type="radio" name="theme" value="brutal" checked><span class="theme-dot theme-dot-brutal" aria-hidden="true"></span><span class="theme-name">Брутальная</span><span class="theme-sub">мужская · сталь и кровь</span></label>
+        <label class="settings-opt theme-opt"><input type="radio" name="theme" value="femme"><span class="theme-dot theme-dot-femme" aria-hidden="true"></span><span class="theme-name">Для девушек</span><span class="theme-sub">слива и роза</span></label>
+        <label class="settings-opt theme-opt"><input type="radio" name="theme" value="youth"><span class="theme-dot theme-dot-youth" aria-hidden="true"></span><span class="theme-name">Молодёжная</span><span class="theme-sub">неон и граффити</span></label>
+        <label class="settings-opt theme-opt"><input type="radio" name="theme" value="boss"><span class="theme-dot theme-dot-boss" aria-hidden="true"></span><span class="theme-name">Для руководителя</span><span class="theme-sub">графит и платина</span></label>
+      </fieldset>
+    </div>
+
+    <!-- Администрирование (6.37): видно только администратору приложения (users.is_admin). -->
+    <div id="admin-panel" class="people-search-panel settings-panel admin-panel hidden" role="dialog" aria-modal="true" aria-labelledby="admin-title">
+      <div class="settings-head">
+        <div id="admin-title" class="sheet-title">Администрирование</div>
+        <button type="button" id="admin-close" class="chip-cancel" aria-label="Закрыть администрирование">✕</button>
+      </div>
+      <div id="admin-overview" class="admin-overview"></div>
+      <div id="admin-body" class="admin-body"></div>
     </div>
 
     <div id="chat-list" class="chat-list"></div>
@@ -131,13 +162,17 @@
         </div>
         <!-- Покинуть чат: выйти из группы (или убрать личный чат у себя) — с подтверждением. -->
         <div class="chat-tools">
-          <button type="button" id="btn-chat-mute" class="chat-tool" title="Отключить уведомления" aria-label="Уведомления чата">🔔</button>
+          <button type="button" id="btn-chat-refresh" class="chat-tool hidden" title="Обновить канал" aria-label="Обновить канал"><span class="chan-refresh-glyph">⟳</span></button>
+          <button type="button" id="btn-chat-mute" class="chat-tool" title="Отключить уведомления" aria-label="Уведомления чата"><svg class="icon-bell" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"></path><path d="M13.73 21a2 2 0 0 1-3.46 0"></path></svg></button>
           <button type="button" id="btn-chat-search" class="chat-tool" title="Поиск по переписке" aria-label="Поиск по переписке">⌕</button>
           <button type="button" id="btn-group-manage" class="chat-tool hidden" title="Управление группой" aria-label="Управление группой">⋯</button>
         </div>
         <button type="button" id="btn-leave-chat" class="chat-leave" title="Покинуть чат" aria-label="Покинуть чат">Покинуть</button>
       </header>
       <button type="button" id="pinned-bar" class="pinned-bar hidden"></button>
+
+      <!-- 6.37: ручное обновление тематического канала — тянем ленту вниз от верха -->
+      <div id="chan-pull" class="chan-pull" aria-hidden="true"><span id="chan-pull-text">Потяни вниз, чтобы обновить</span></div>
 
       <div id="messages" class="messages" role="log" aria-live="polite" aria-label="Сообщения"></div>
       <div id="typing" class="typing-line" aria-live="polite"></div>
@@ -176,8 +211,9 @@
   </div>
 </div>
 
-<div id="lightbox" class="lightbox hidden" role="dialog" aria-modal="true" aria-label="Фото">
+<div id="lightbox" class="lightbox hidden" role="dialog" aria-modal="true" aria-label="Вложение">
   <img id="lightbox-img" src="" alt="Фото">
+  <video id="lightbox-video" class="hidden" controls playsinline preload="metadata"></video>
   <div id="lightbox-actions" class="lightbox-actions">
     <button id="lightbox-save" class="lightbox-btn" type="button" title="Сохранить фото" aria-label="Сохранить фото">⬇ Сохранить</button>
     <button id="lightbox-forward" class="lightbox-btn" type="button" title="Переслать" aria-label="Переслать">↪ Переслать</button>
@@ -262,10 +298,49 @@
 <div id="channels-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="channels-title">
   <div class="modal-card">
     <h2 id="channels-title">📢 Каналы</h2>
-    <div class="modal-sub">Тематические каналы Синдиката — подпишись, если ещё нет</div>
+    <div class="modal-sub">Официальные каналы Синдиката — общие для всех, только для чтения</div>
     <div id="channels-list" class="modal-people"></div>
+
+    <!-- 6.39: личные тематические каналы участника — фишка приложения -->
+    <div class="modal-section-title">Мои тематические каналы</div>
+    <div class="modal-sub pchannel-hint">Создай свой канал и добавь любимые Telegram-каналы — их посты поедут к тебе</div>
+    <div id="my-channels-list" class="modal-people"></div>
+    <form id="my-channel-form" class="pchannel-form hidden">
+      <input name="title" placeholder="Название канала" maxlength="80" autocomplete="off" required>
+      <input name="about" placeholder="О чём канал (необязательно)" maxlength="300" autocomplete="off">
+      <div class="pchannel-form-actions">
+        <button type="submit" class="primary">Создать</button>
+        <button type="button" class="ghost" id="my-channel-cancel">Отмена</button>
+      </div>
+    </form>
+    <button type="button" id="my-channel-add" class="ghost pchannel-add"><svg class="pchannel-add-plus" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 5v14M5 12h14"></path></svg><span>Создать свой канал</span></button>
+
     <div class="modal-actions">
       <button id="channels-close" class="ghost">Закрыть</button>
+    </div>
+  </div>
+</div>
+
+<!-- 6.39: управление личным тематическим каналом: название, описание, Telegram-источники -->
+<div id="pchannel-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="pchannel-heading">
+  <div class="modal-card">
+    <h2 id="pchannel-heading">Мой канал</h2>
+    <div class="modal-sub">Дублирует посты из выбранных Telegram-каналов. Виден только тебе.</div>
+    <form id="pchannel-form" class="pchannel-form">
+      <input name="title" placeholder="Название канала" maxlength="80" autocomplete="off" required>
+      <input name="about" placeholder="О чём канал" maxlength="300" autocomplete="off">
+      <button type="submit" class="primary">Сохранить</button>
+    </form>
+    <div class="modal-section-title">Telegram-каналы-источники</div>
+    <div id="pchannel-sources" class="pchannel-sources"></div>
+    <form id="pchannel-source-form" class="pchannel-form">
+      <input name="source" placeholder="t.me/канал или @канал" maxlength="200" autocomplete="off" required>
+      <button type="submit" class="primary">Добавить источник</button>
+    </form>
+    <div class="modal-actions">
+      <button type="button" id="pchannel-refresh" class="ghost">⟳ Проверить сейчас</button>
+      <button type="button" id="pchannel-delete" class="ghost pchannel-danger">Удалить канал</button>
+      <button type="button" id="pchannel-close" class="ghost">Закрыть</button>
     </div>
   </div>
 </div>
@@ -281,11 +356,13 @@
   <button id="install-close" class="install-close" type="button" title="Скрыть" aria-label="Скрыть">✕</button>
 </div>
 
-<script src="/static/js/media.js?v=6.28"></script>
-<script src="/static/js/search.js?v=6.28"></script>
-<script src="/static/js/groups.js?v=6.28"></script>
-<script src="/static/js/settings.js?v=6.28"></script>
-<script src="/static/js/badge.js?v=6.28"></script>
-<script src="/static/app.js?v=6.28"></script>
+<script src="/static/js/media.js?v=6.42"></script>
+<script src="/static/js/search.js?v=6.42"></script>
+<script src="/static/js/groups.js?v=6.42"></script>
+<script src="/static/js/settings.js?v=6.42"></script>
+<script src="/static/js/badge.js?v=6.42"></script>
+<script src="/static/js/admin.js?v=6.42"></script>
+<script src="/static/js/channels.js?v=6.42"></script>
+<script src="/static/app.js?v=6.42"></script>
 </body>
 </html>

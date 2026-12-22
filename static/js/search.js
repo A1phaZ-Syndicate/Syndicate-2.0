@@ -60,6 +60,7 @@
       }
       if (h.text) return h.text;
       if (h.media_kind === "image") return "Фото";
+      if (h.media_kind === "video") return "Видео";
       return "Вложение";
     }
 

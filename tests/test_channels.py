@@ -34,19 +34,55 @@ def main() -> int:
 
     chats = c.get("/api/chats", headers=ha).json()
     channels = [ch for ch in chats if ch.get("is_channel")]
-    res.append(("три тематических канала создались сами", len(channels) == 3))
+    res.append(("четыре тематических канала создались сами", len(channels) == 4))
     titles = [ch["title"] for ch in channels]
     res.append(("есть «Новости»", any("Новости" in t for t in titles)))
     res.append(("есть «Спорт»", any("Спорт" in t for t in titles)))
     res.append(("есть «Мемы»", any("Мемы" in t for t in titles)))
+    res.append(("есть «Кино»", any("Кино" in t for t in titles)))
     res.append(("новый участник подписан на все каналы и не админ",
                 all(ch["my_role"] == "member" for ch in channels)))
     res.append(("у канала есть описание", all(ch.get("channel_about") for ch in channels)))
+    # 6.35: RSS-источники из тематических каналов убраны — наполнение только из Telegram.
+    res.append(("RSS-источники из кода убраны (нет CHANNEL_FEEDS, _feed_cycle, _feed_items)",
+                not hasattr(srv, "CHANNEL_FEEDS") and not hasattr(srv, "_feed_cycle")
+                and not hasattr(srv, "_feed_items") and not hasattr(srv, "_feed_text")))
+    with open(os.path.join(ROOT, "server.py"), "r", encoding="utf-8") as _f:
+        _src = _f.read().lower()
+    res.append(("в сервере не осталось упоминаний rss", "rss" not in _src))
 
     def find(keyword):
         return next(ch for ch in channels if keyword in ch["title"])
 
-    news, sport, memes = find("Новости"), find("Спорт"), find("Мемы")
+    news, sport, memes, kino = find("Новости"), find("Спорт"), find("Мемы"), find("Кино")
+
+    # 6.31: у тематических каналов — рисованные гербы в стиле приложения вместо инициалов.
+    res.append(("у всех каналов есть аватарка-герб", all(
+        str(ch.get("avatar") or "").startswith("/api/channel-avatar/") for ch in channels)))
+    res.append(("у каждого канала свой герб по его ключу", all(
+        f"/api/channel-avatar/{k}?" in (news.get("avatar") or "") for k in ("news",))
+        and f"/api/channel-avatar/sport?" in (sport.get("avatar") or "")
+        and f"/api/channel-avatar/memes?" in (memes.get("avatar") or "")
+        and f"/api/channel-avatar/kino?" in (kino.get("avatar") or "")))
+    emblems = {k: c.get(f"/api/channel-avatar/{k}?v=1") for k in ("news", "sport", "memes", "kino")}
+    res.append(("герб отдаётся как SVG и кэшируется", all(
+        r.status_code == 200 and r.headers["content-type"].startswith("image/svg+xml")
+        and "immutable" in (r.headers.get("cache-control") or "") for r in emblems.values())))
+    res.append(("герб — вектор в стиле приложения (золото, рамка, без внешних ссылок)", all(
+        r.text.startswith("<svg") and "c9a227" in r.text and "http://" not in r.text.split("xmlns")[-1].split(">")[0][10:]
+        for r in emblems.values())))
+    res.append(("гербы у каналов разные", len({r.text for r in emblems.values()}) == 4))
+    res.append(("неизвестный канал — 404", c.get("/api/channel-avatar/nope").status_code == 404))
+    res.append(("герб канала есть и в каталоге /api/channels", all(
+        str(x.get("avatar") or "").startswith("/api/channel-avatar/")
+        for x in c.get("/api/channels", headers=ha).json())))
+    res.append(("в участниках канала у бота — аватарка-герб", any(
+        str(m.get("avatar") or "").startswith("/api/channel-avatar/")
+        for ch in channels for m in ch.get("members", [])
+        if str(m.get("username", "")).endswith("_syndicate"))))
+    res.append(("в «Мемах» у бота — свой герб", any(
+        str(m.get("author_avatar") or "").startswith("/api/channel-avatar/memes")
+        for m in c.get(f"/api/chats/{memes['id']}/messages", headers=ha).json())))
 
     # Стартовое наполнение: в «Мемах» — картинки и текстовые мемы.
     mem_msgs = c.get(f"/api/chats/{memes['id']}/messages", headers=ha).json()
@@ -83,6 +119,10 @@ def main() -> int:
     # Читать и реагировать может любой подписчик.
     got = c.get(f"/api/chats/{news['id']}/messages", headers=ha).json()
     res.append(("подписчик видит пост канала", any(m["id"] == post_id for m in got)))
+    # 6.31: у поста бота-администратора аватар автора — герб канала, а не инициалы.
+    res.append(("у поста канала аватар автора — герб канала", all(
+        str(m.get("author_avatar") or "").startswith("/api/channel-avatar/news")
+        for m in got if "Синдикат" in (m.get("author_name") or ""))))
     r = c.post(f"/api/chats/{news['id']}/messages/{post_id}/reactions",
                headers=ha, json={"emoji": "\u2764\ufe0f"})
     res.append(("реакция подписчика в канале работает", r.status_code == 200))
@@ -96,7 +136,7 @@ def main() -> int:
 
     # Каталог каналов и отписка/подписка.
     cat = c.get("/api/channels", headers=ha).json()
-    res.append(("каталог /api/channels — 3 канала", len(cat) == 3))
+    res.append(("каталог /api/channels — 4 канала", len(cat) == 4))
     res.append(("в каталоге видно, что подписан", all(x["joined"] for x in cat)))
     res.append(("каталог считает подписчиков-людей", all(x["subscribers"] == 2 for x in cat)))
     res.append(("у канала виден последний пост в каталоге",
@@ -132,29 +172,14 @@ def main() -> int:
     # Новый зарегистрированный сразу подписан.
     hc, carol = reg("carol")
     ch_carol = [ch for ch in c.get("/api/chats", headers=hc).json() if ch.get("is_channel")]
-    res.append(("новый пользователь сразу в 3 каналах", len(ch_carol) == 3))
+    res.append(("новый пользователь сразу в 4 каналах", len(ch_carol) == 4))
     res.append(("healthz считает людей, не ботов", c.get("/healthz").json()["users"] == 3))
 
-    # Разбор ленты: RSS -> запись; текст поста; фильтр грубостей.
-    rss = """<?xml version="1.0"?><rss><channel><title>Тест</title>
-    <item><title>Заголовок новости</title><link>https://example.org/news/1</link>
-      <description><![CDATA[Короткая подводка<br>вторая строка]]></description>
-      <pubDate>Mon, 21 Dec 2026 12:00:00 +0300</pubDate>
-      <guid>https://example.org/news/1</guid>
-      <enclosure url="https://example.org/pic.jpg" type="image/jpeg"/></item></channel></rss>"""
-    items = srv._feed_items(rss.encode("utf-8"))
-    res.append(("RSS разобран в запись", len(items) == 1 and items[0]["link"].endswith("/news/1")))
-    res.append(("у записи есть guid, описание и картинка",
-                items[0]["guid"].endswith("/news/1") and "вторая строка" in items[0]["description"]
-                and items[0]["enclosure"].endswith("pic.jpg")))
-    news_text = srv._feed_text("news", items[0])
-    res.append(("текст новости: заголовок, подводка без тегов и ссылка",
-                news_text.startswith("Заголовок новости") and "<br>" not in news_text
-                and news_text.endswith("https://example.org/news/1")))
+    # Фильтр грубостей: в «Мемы» взрослые шутки не пускаем.
     joke = {"title": "Анекдот", "description": "Ищем пару ЖМЖ. — А вы свингеры или пчеловоды?", "link": ""}
-    res.append(("грубости из анекдотов отсекаются фильтром", srv._feed_blocked("memes", joke)))
+    res.append(("грубости отсекаются фильтром", srv._feed_blocked("memes", joke)))
     good_joke = {"title": "Анекдот", "description": "Штирлиц упал в обморок. Обморок выжил.", "link": ""}
-    res.append(("безобидный анекдот проходит", not srv._feed_blocked("memes", good_joke)))
+    res.append(("безобидный пост проходит", not srv._feed_blocked("memes", good_joke)))
     res.append(("фильтр не трогает новости и спорт", not srv._feed_blocked("news", joke)))
 
     # 6.25: уведомления выбранного чата или канала отключаются («без звука»)

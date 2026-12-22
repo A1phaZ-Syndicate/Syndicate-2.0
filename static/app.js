@@ -3,7 +3,7 @@
   "use strict";
 
   const $ = (sel) => document.querySelector(sel);
-  const APP_VERSION = "6.28";
+  const APP_VERSION = "6.42";
   window.__syndicateVersion = APP_VERSION;
 
   // Страница могла прийти из старого кеша (service worker отдаёт её из кеша) и
@@ -72,7 +72,22 @@
       opts.headers["Content-Type"] = "application/json";
       opts.body = JSON.stringify(options.body);
     }
-    const res = await fetch(path, opts);
+    // 6.37: необязательный таймаут запроса — чтобы ожидание не длилось вечно, если сервер молчит.
+    let timer = null;
+    if (options.timeout) {
+      const ctrl = new AbortController();
+      opts.signal = ctrl.signal;
+      timer = setTimeout(() => ctrl.abort(), options.timeout);
+    }
+    let res;
+    try {
+      res = await fetch(path, opts);
+    } catch (ex) {
+      if (ex && ex.name === "AbortError") throw new Error("Сервер не ответил вовремя — попробуй ещё раз");
+      throw new Error("Нет связи с сервером");
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
     const data = await res.json().catch(() => null);
     if (res.status === 401) {
       const isAuthCall = path === "/api/login" || path === "/api/register";
@@ -104,10 +119,18 @@
   let fmtSize, saveMedia, copyText, resizePhotoFile, uploadChatFile;
 
   // Короткая подпись сообщения для списка чатов и push («Фото», «Файл: …»).
+  // 6.38: короткое слово для вложения — «Фото», «Видео», «Файл: …».
+  function mediaWord(media) {
+    if (!media) return "Фото";
+    if (media.kind === "video") return "Видео";
+    if (media.kind === "file") return "Файл: " + (media.name || "");
+    return "Фото";
+  }
+
   function msgPreview(m) {
     if (!m) return "";
     if (m.text) return m.text;
-    if (m.media) return m.media.kind === "file" ? ("Файл: " + (m.media.name || "")) : "Фото";
+    if (m.media) return mediaWord(m.media);
     return "";
   }
 
@@ -120,6 +143,18 @@
     if (!parts.length) return "?";
     return (parts[0][0] + (parts[1] ? parts[1][0] : "")).toUpperCase();
   };
+
+  // 6.37: колокольчик — вектор, а не эмодзи. Эмодзи в системных шрифтах сидит на разных
+  // базовых линиях и вылезает из центра рамки, а SVG центрируется самой вёрсткой.
+  const BELL_SVG = '<svg class="icon-bell" viewBox="0 0 24 24" aria-hidden="true" focusable="false">' +
+    '<path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"></path>' +
+    '<path d="M13.73 21a2 2 0 0 1-3.46 0"></path></svg>';
+  const BELL_OFF_SVG = '<svg class="icon-bell icon-bell-off" viewBox="0 0 24 24" aria-hidden="true" focusable="false">' +
+    '<path d="M13.73 21a2 2 0 0 1-3.46 0"></path>' +
+    '<path d="M18.63 13A17.89 17.89 0 0 1 18 8"></path>' +
+    '<path d="M6.26 6.26A5.86 5.86 0 0 0 6 8c0 7-3 9-3 9h14"></path>' +
+    '<path d="M18 8a6 6 0 0 0-9.33-5"></path>' +
+    '<path d="m1 1 22 22"></path></svg>';
 
   const fmtTime = (ts) => new Date(ts * 1000)
     .toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
@@ -156,12 +191,78 @@
   const canManageGroup = (chat) => !!chat && chat.type === "group" && (!chat.is_channel || channelAdmin(chat));
 
   function refreshChannelUi(chat) {
-    const readOnly = !!(chat && chat.is_channel && !channelAdmin(chat));
+    // 6.42: личный тематический канал — только просмотр постов, даже для владельца и администратора:
+    // писать в него нельзя никому. Официальный канал — как раньше: подписчику нельзя, админу можно.
+    const personal = !!(chat && chat.is_personal_channel);
+    const readOnly = !!(chat && chat.is_channel && (personal || !channelAdmin(chat)));
     document.querySelector(".composer")?.classList.toggle("hidden", readOnly);
     const note = $("#channel-readonly");
-    if (note) note.classList.toggle("hidden", !readOnly);
+    if (note) {
+      note.textContent = personal
+        ? "📢 Личный канал — только просмотр постов"
+        : "📢 В канале пишут только администраторы";
+      note.classList.toggle("hidden", !readOnly);
+    }
     const leave = $("#btn-leave-chat");
     if (leave) leave.textContent = chat && chat.is_channel ? "Отписаться" : "Покинуть";
+    // 6.37: «⟳» в шапке — только у тематических каналов (ручное обновление ленты).
+    const refresh = $("#btn-chat-refresh");
+    if (refresh) refresh.classList.toggle("hidden", !(chat && chat.is_channel));
+    resetChanPull();
+  }
+
+  // Версия 6.37: ручное обновление тематического канала — кнопка «⟳» в шапке и «потянуть ленту вниз».
+  // Сервер проверяет Telegram-источники этого канала прямо сейчас, не дожидаясь фоновых 20 минут.
+  const channelRefresh = { busy: false };
+  const chanPull = { startY: null, dist: 0, armed: false };
+  const CHAN_PULL_TRIGGER = 64;   // на сколько пикселей потянуть, чтобы отпустить «в обновление»
+  const CHAN_PULL_MAX = 110;      // дальше полоска не растёт
+  const CHAN_PULL_HINT = "Потяни вниз, чтобы обновить";
+
+  function paintChanPull(height, text, mode) {
+    const bar = $("#chan-pull");
+    const label = $("#chan-pull-text");
+    if (!bar) return;
+    bar.style.height = height > 0 ? Math.round(height) + "px" : "0px";
+    bar.classList.toggle("on", height > 0);
+    bar.classList.toggle("armed", mode === "armed");
+    bar.classList.toggle("busy", mode === "busy");
+    if (label && text !== undefined) label.textContent = text;
+  }
+
+  function resetChanPull() {
+    chanPull.startY = null; chanPull.dist = 0; chanPull.armed = false;
+    if (!channelRefresh.busy) paintChanPull(0, CHAN_PULL_HINT, "");
+  }
+
+  async function refreshChannel(chatId) {
+    const id = chatId || state.activeId;
+    const chat = state.chats.find((c) => c.id === id);
+    if (!chat || !chat.is_channel || channelRefresh.busy) return;
+    channelRefresh.busy = true;
+    const btn = $("#btn-chat-refresh");
+    if (btn) { btn.classList.add("spin"); btn.disabled = true; }
+    paintChanPull(30, "Обновляем канал…", "busy");
+    try {
+      // 6.37: ждём не дольше таймаута — сервер сам отвечает «идёт в фоне», если Telegram тормозит.
+      const res = await api(`/api/chats/${id}/refresh`, { method: "POST", timeout: 25000 });
+      const posted = Number(res && res.posted) || 0;
+      const cooldown = Number(res && res.cooldown) || 0;
+      const sources = Number(res && res.sources) || 0;
+      if (res && res.busy) toast("Канал уже проверяется — новые посты появятся сами");
+      else if (res && res.pending) toast("Telegram отвечает медленно — проверка идёт в фоне, посты появятся сами");
+      else if (cooldown > 0) toast(`Канал проверяли только что — повтори через ${cooldown} с`);
+      else if (!sources) toast("У канала нет Telegram-источников — добавь в админ-панели", "error");
+      else if (posted > 0) toast(posted === 1 ? "Новый пост в канале" : `Новых постов: ${posted}`);
+      else toast("Канал проверен — новых постов нет");
+      if (posted > 0 && state.activeId === id) await syncActiveChat();
+    } catch (ex) {
+      toast((ex && ex.message) || "Не получилось обновить канал", "error");
+    } finally {
+      channelRefresh.busy = false;
+      if (btn) { btn.classList.remove("spin"); btn.disabled = false; }
+      paintChanPull(0, CHAN_PULL_HINT, "");
+    }
   }
 
   // Колокольчик в шапке чата: 🔔 уведомления включены, 🔕 — отключены.
@@ -170,7 +271,7 @@
     if (!bell) return;
     const muted = !!(chat && chat.muted);
     const what = chat && chat.is_channel ? "канала" : "чата";
-    bell.textContent = muted ? "🔕" : "🔔";
+    bell.innerHTML = muted ? BELL_OFF_SVG : BELL_SVG;
     bell.title = muted ? `Включить уведомления ${what}` : `Отключить уведомления ${what}`;
     bell.setAttribute("aria-label", muted ? "Уведомления отключены" : "Уведомления включены");
     bell.classList.toggle("off", muted);
@@ -179,6 +280,11 @@
   const chatSubtitle = (chat) => {
     if (chat.type === "group") {
       if (chat.is_channel) {
+        if (chat.is_personal_channel) {
+          // 6.39: личный тематический канал — вместо «подписчиков» показываем, сколько у него источников
+          const n = Number(chat.channel_sources) || 0;
+          return "мой канал · " + n + " " + plural(n, "источник", "источника", "источников");
+        }
         return "канал · " + chat.members.length + " " +
           plural(chat.members.length, "подписчик", "подписчика", "подписчиков");
       }
@@ -241,6 +347,7 @@
     if (state.ws) { try { state.ws.close(); } catch (_) {} state.ws = null; }
     $("#app").classList.add("hidden");
     $("#auth-screen").classList.remove("hidden");
+    window.dispatchEvent(new CustomEvent("syn:me", { detail: null }));
     if (ctx.badge) ctx.badge.update(0);
   }
 
@@ -251,6 +358,8 @@
     $("#app").classList.remove("hidden");
     $("#me-name").textContent = me.display_name;
     paintAvatar($("#me-avatar"), me.avatar_color, me.display_name, me.avatar);
+    // 6.37: модули узнают, кто вошёл (например, кнопка администрирования — только у is_admin).
+    window.dispatchEvent(new CustomEvent("syn:me", { detail: me }));
   }
 
   // Ссылка вида /?invite=КОД: показать группу, спросить и вступить. Работает и после входа.
@@ -880,6 +989,39 @@
   ["touchstart", "wheel", "pointerdown"].forEach((ev) => {
     $("#messages").addEventListener(ev, () => releaseScrollPin(), { passive: true });
   });
+
+  // 6.37: потянуть ленту канала вниз от верха — обновить его, не дожидаясь фоновых 20 минут.
+  (function bindChanPull() {
+    const box = $("#messages");
+    if (!box) return;
+    box.addEventListener("touchstart", (e) => {
+      const chat = state.chats.find((c) => c.id === state.activeId);
+      chanPull.startY = null; chanPull.dist = 0; chanPull.armed = false;
+      if (!chat || !chat.is_channel || channelRefresh.busy) return;
+      if (e.touches.length !== 1 || box.scrollTop > 0) return;
+      chanPull.startY = e.touches[0].clientY;
+    }, { passive: true });
+    box.addEventListener("touchmove", (e) => {
+      if (chanPull.startY === null) return;
+      if (box.scrollTop > 0) { resetChanPull(); return; }
+      const dy = e.touches[0].clientY - chanPull.startY;
+      if (dy <= 0) { chanPull.dist = 0; chanPull.armed = false; paintChanPull(0, CHAN_PULL_HINT, ""); return; }
+      chanPull.dist = Math.min(CHAN_PULL_MAX, dy * 0.55);
+      chanPull.armed = chanPull.dist >= CHAN_PULL_TRIGGER;
+      paintChanPull(chanPull.dist, chanPull.armed ? "Отпусти — обновим канал" : CHAN_PULL_HINT,
+        chanPull.armed ? "armed" : "");
+      if (e.cancelable) e.preventDefault();
+    }, { passive: false });
+    const finish = (run) => {
+      if (chanPull.startY === null) return;
+      const armed = chanPull.armed;
+      chanPull.startY = null; chanPull.dist = 0; chanPull.armed = false;
+      if (run && armed) refreshChannel(state.activeId);
+      else paintChanPull(0, CHAN_PULL_HINT, "");
+    };
+    box.addEventListener("touchend", () => finish(true));
+    box.addEventListener("touchcancel", () => finish(false));
+  })();
   document.addEventListener("keydown", (e) => {
     if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End"].includes(e.key)) releaseScrollPin();
   });
@@ -1065,6 +1207,10 @@
         `<div class="file-size">${fmtSize(m.media.size)}</div></div>` +
         `<button type="button" class="file-btn file-save" title="Сохранить файл">⬇</button>` +
         `<button type="button" class="file-btn file-fwd" title="Переслать">↪</button></div>`;
+    } else if (m.media && m.media.kind === "video") {
+      // 6.38: видео проигрываем прямо в ленте; ⤢ — открыть плеер в лайтбоксе.
+      html += `<div class="video"><video src="${esc(mediaSrc(m.media.id))}" controls playsinline preload="metadata"` +
+        `></video><button type="button" class="video-expand" title="Открыть во весь экран" aria-label="Открыть видео">⤢</button></div>`;
     } else if (m.media) {
       html += `<div class="photo"><img src="${esc(mediaSrc(m.media.id))}" alt="Фото" loading="lazy"` +
         (m.media.width ? ` width="${Number(m.media.width)}" height="${Number(m.media.height)}"` : "") +
@@ -1082,7 +1228,26 @@
     const quote = b.querySelector(".quote");
     if (quote) quote.addEventListener("click", () => jumpToMessage(Number(quote.dataset.reply)));
     const photo = b.querySelector(".photo img");
-    if (photo) photo.addEventListener("click", () => openLightbox(photo.src, m.media, m));
+    if (photo) {
+      photo.addEventListener("click", () => openLightbox(photo.src, m.media, m));
+      // 6.41: картинка не открылась (сеть моргнула / кеш отдал ошибку) — одна повторная попытка,
+      // иначе так и оставалась бы битой до перезахода в чат.
+      photo.addEventListener("error", () => {
+        if (photo.dataset.retried) return;
+        photo.dataset.retried = "1";
+        photo.src = mediaSrc(m.media.id) + "&retry=" + Date.now();
+      });
+    }
+    const videoBox = b.querySelector(".video");
+    if (videoBox && m.media && m.media.kind === "video") {
+      const vid = videoBox.querySelector("video");
+      const expand = videoBox.querySelector(".video-expand");
+      if (expand) expand.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (vid) { try { vid.pause(); } catch (_) {} }
+        openLightbox(mediaSrc(m.media.id), m.media, m);
+      });
+    }
     const fileCard = b.querySelector(".file-card");
     if (fileCard) {
       const media = m.media;
@@ -1130,7 +1295,7 @@
     state.replyTo = {
       id: m.id,
       author_name: m.author_name,
-      text: m.text || (m.media ? (m.media.kind === "file" ? "Файл: " + (m.media.name || "") : "Фото") : ""),
+      text: m.text || (m.media ? mediaWord(m.media) : ""),
     };
     paintComposerPreview();
     const input = $("#composer-input");
@@ -1157,7 +1322,8 @@
     const hasMedia = !!m.media;
     const saveBtn = sheet.querySelector('[data-act="save"]');
     saveBtn.classList.toggle("hidden", !hasMedia);
-    if (hasMedia) saveBtn.textContent = m.media.kind === "file" ? "⬇ Сохранить файл" : "⬇ Сохранить фото";
+    if (hasMedia) saveBtn.textContent = m.media.kind === "file" ? "⬇ Сохранить файл"
+      : (m.media.kind === "video" ? "⬇ Сохранить видео" : "⬇ Сохранить фото");
     sheet.querySelector('[data-act="copy"]').classList.toggle("hidden", !m.text);
     sheet.querySelector('[data-act="edit"]').classList.toggle("hidden", m.user_id !== state.me.id || !m.text);
     const chat = state.chats.find((c) => c.id === m.chat_id);
@@ -1194,7 +1360,7 @@
     let timer = null;
     const cancel = () => { clearTimeout(timer); timer = null; };
     const skip = (target) => target && target.closest &&
-      target.closest(".quote, .photo img, .reply-btn, .file-card, .msg-link");
+      target.closest(".quote, .photo img, .video, .reply-btn, .file-card, .msg-link");
     el.addEventListener("touchstart", (e) => {
       if (skip(e.target)) return;
       cancel();
@@ -1315,79 +1481,6 @@
     }, 250);
   });
 
-  /* ---- каталог тематических каналов: 📢 в шапке ---- */
-
-  function openChannelsModal() {
-    const modal = $("#channels-modal");
-    const list = $("#channels-list");
-    if (!modal || !list) return;
-    list.innerHTML = '<div class="empty-state" style="font-size:13px">Загружаем…</div>';
-    modal.classList.remove("hidden");
-    api("/api/channels").then((items) => {
-      list.innerHTML = "";
-      if (!items.length) {
-        list.innerHTML = '<div class="empty-state" style="font-size:13px">Каналов пока нет</div>';
-        return;
-      }
-      for (const ch of items) {
-        const row = document.createElement("div");
-        row.className = "row";
-        const m = !!ch.muted;
-        row.innerHTML = `
-          <div class="avatar-wrap">${avatarTag(null, ch.title, "#5e8bb5")}</div>
-          <div class="row-body">
-            <div class="row-top">
-              <div class="row-title">${esc(ch.title)}${m ? '<span class="row-mute" title="Без звука">🔕</span>' : ""}</div>
-              <div class="row-time">${ch.joined ? "подписан" : "подписаться"}</div>
-            </div>
-            <div class="row-sub">${esc(ch.about || "")}</div>
-          </div>${ch.joined ? `<button type="button" class="chan-mute${m ? " off" : ""}" title="${m ? "Включить уведомления канала" : "Отключить уведомления канала"}" aria-label="Уведомления канала">${m ? "🔕" : "🔔"}</button>` : ""}`;
-        const bell = row.querySelector(".chan-mute");
-        if (bell) {
-          bell.addEventListener("click", async (e) => {
-            e.stopPropagation();
-            try {
-              const fresh = await api(`/api/chats/${ch.id}/settings`, { method: "PUT", body: { muted: !ch.muted } });
-              ch.muted = fresh && typeof fresh.muted === "boolean" ? fresh.muted : !ch.muted;
-              if (fresh && fresh.id) upsertChat(fresh);
-              else {
-                const known = state.chats.find((c) => c.id === ch.id);
-                if (known) known.muted = ch.muted;
-              }
-              bell.textContent = ch.muted ? "🔕" : "🔔";
-              bell.classList.toggle("off", ch.muted);
-              bell.title = ch.muted ? "Включить уведомления канала" : "Отключить уведомления канала";
-              renderChatList();
-              if (state.activeId === ch.id) paintChatMute(state.chats.find((c) => c.id === ch.id));
-              toast(ch.muted ? "Уведомления канала отключены" : "Уведомления канала включены");
-            } catch (ex) {
-              toast(ex.message || "Не получилось изменить уведомления");
-            }
-          });
-        }
-        row.addEventListener("click", async () => {
-          try {
-            if (!ch.joined) await api(`/api/channels/${ch.id}/subscribe`, { method: "POST" });
-            modal.classList.add("hidden");
-            await reloadChats();
-            openChat(ch.id);
-          } catch (ex) {
-            toast(ex.message || "Не получилось открыть канал");
-          }
-        });
-        list.appendChild(row);
-      }
-    }).catch(() => {
-      list.innerHTML = '<div class="empty-state" style="font-size:13px">Не получилось загрузить каналы</div>';
-    });
-  }
-
-  $("#btn-channels")?.addEventListener("click", openChannelsModal);
-  $("#channels-close")?.addEventListener("click", () => $("#channels-modal")?.classList.add("hidden"));
-  $("#channels-modal")?.addEventListener("click", (e) => {
-    if (e.target.id === "channels-modal") e.target.classList.add("hidden");
-  });
-
   /* ---- удаление сообщения: у себя или у всех (у собеседника) ---- */
 
   let deleteMessageTarget = null;
@@ -1450,6 +1543,11 @@
   function forgetCachedMessage(chatId, id) {
     const cached = cacheGet(K.msgs(chatId));
     if (Array.isArray(cached)) cacheSet(K.msgs(chatId), cached.filter((x) => x.id !== id));
+  }
+
+  // 6.38: выкинуть из кеша всю ленту чата (после чистки старых постов канала).
+  function forgetCachedMessages(chatId) {
+    try { localStorage.removeItem(K.msgs(chatId)); } catch (_) {}
   }
 
   async function deleteMessage(m, scope) {
@@ -1521,6 +1619,9 @@
       else toast(patch.muted ? `Уведомления ${what} отключены` : `Уведомления ${what} включены`);
     } catch (ex) { toast(ex.message, "error"); }
   }
+
+  // 6.37: «⟳» в шапке канала — обновить ленту вручную (то же, что потянуть её вниз).
+  $("#btn-chat-refresh")?.addEventListener("click", () => refreshChannel(state.activeId));
 
   // Колокольчик в шапке открытого чата/канала: вкл/выкл уведомления одним нажатием.
   $("#btn-chat-mute")?.addEventListener("click", () => {
@@ -1643,13 +1744,31 @@
   let lightboxMedia = null;
   let lightboxMessage = null;
 
+  // 6.38: лайтбокс показывает и фото, и видео (#lightbox-video — плеер с управлением).
   function openLightbox(src, media, message) {
     const box = $("#lightbox");
     const img = $("#lightbox-img");
+    const vid = $("#lightbox-video");
     if (!box || !img) return;
     lightboxMedia = media || null;
     lightboxMessage = message || null;
-    img.src = src;
+    const isVideo = !!(media && media.kind === "video");
+    if (vid && isVideo) {
+      img.classList.add("hidden");
+      img.removeAttribute("src");
+      vid.classList.remove("hidden");
+      vid.src = src;
+      try { const p = vid.play(); if (p && p.catch) p.catch(() => {}); } catch (_) {}
+    } else {
+      if (vid) {
+        try { vid.pause(); } catch (_) {}
+        vid.classList.add("hidden");
+        vid.removeAttribute("src");
+        try { vid.load(); } catch (_) {}
+      }
+      img.classList.remove("hidden");
+      img.src = isVideo ? "" : src;
+    }
     const actions = $("#lightbox-actions");
     if (actions) actions.classList.toggle("hidden", !media);
     box.classList.remove("hidden");
@@ -1658,14 +1777,22 @@
   function closeLightbox() {
     const box = $("#lightbox");
     const img = $("#lightbox-img");
+    const vid = $("#lightbox-video");
     if (box) box.classList.add("hidden");
-    if (img) img.src = "";
+    if (img) { img.src = ""; img.classList.remove("hidden"); }
+    if (vid) {
+      try { vid.pause(); } catch (_) {}
+      vid.classList.add("hidden");
+      vid.removeAttribute("src");
+      try { vid.load(); } catch (_) {}
+    }
     lightboxMedia = null;
     lightboxMessage = null;
   }
 
+  // Клик по фону (не по картинке/плееру и не по кнопкам) или по крестику закрывает лайтбокс.
   $("#lightbox")?.addEventListener("click", (e) => {
-    if (e.target && e.target.id !== "lightbox-img") closeLightbox();
+    if (e.target && e.target.id === "lightbox") closeLightbox();
   });
   $("#lightbox-close")?.addEventListener("click", closeLightbox);
   $("#lightbox-save")?.addEventListener("click", (e) => {
@@ -1714,7 +1841,7 @@
     paintComposerPreview();
   });
 
-  const MAX_FILE_MB = 20;
+  const MAX_FILE_MB = 50;  // 6.38: хватает на видео из галереи телефона
 
   // Скрепка открывает выбор: «Фото» (сжимается, как раньше) или «Файл» (любой).
   $("#composer-photo")?.addEventListener("click", () => {
@@ -1989,6 +2116,11 @@
       forgetCachedMessage(data.chat_id, data.message_id);
       if (state.replyTo && state.replyTo.id === data.message_id) { state.replyTo = null; paintComposerPreview(); }
       reloadChats();
+    } else if (data.type === "channel_cleaned") {
+      // 6.38: сервер вычистил старые посты тематического канала — перечитываем ленту, если она открыта.
+      forgetCachedMessages(data.chat_id);
+      if (data.chat_id === state.activeId) openChat(data.chat_id);
+      reloadChats();
     } else if (data.type === "chat_deleted") {
       state.chats = state.chats.filter((c) => c.id !== data.chat_id);
       cacheSet(K.chats, state.chats);
@@ -2016,6 +2148,12 @@
       renderChatList();
     } else if (data.type === "user_update") {
       applyUserUpdate(data.user);
+    } else if (data.type === "user_deleted") {
+      // 6.37: администратор удалил пользователя — перечитываем чаты (личные с ним исчезли).
+      const gone = data.user_id;
+      const active = state.chats.find((c) => c.id === state.activeId);
+      if (active && active.type === "direct" && active.members.some((m) => m.id === gone)) showEmptyPane();
+      reloadChats();
     } else if (data.type === "typing") {
       if (data.chat_id === state.activeId && data.user_id !== state.me.id) {
         showTyping(data.chat_id, data.name);
@@ -2036,6 +2174,7 @@
     if (state.me && user.id === state.me.id) {
       state.me = Object.assign({}, state.me, user);
       paintAvatar($("#me-avatar"), state.me.avatar_color, state.me.display_name, state.me.avatar);
+      window.dispatchEvent(new CustomEvent("syn:me", { detail: state.me }));
     }
     for (const chat of state.chats) {
       const member = chat.members.find((m) => m.id === user.id);
@@ -2537,6 +2676,7 @@
     if (shown("#search-modal")) { $("#search-modal").classList.add("hidden"); return true; }
     if (shown("#people-search-panel")) { closePeopleSearch(); return true; }
     if (runMod(30)) return true;                                       // настройки отображения
+    if (runMod(35)) return true;                                       // администрирование
     if (shown("#lightbox")) { closeLightbox(); return true; }
     if (shown("#msg-actions")) { closeMessageActions(); return true; }
     if (shown("#msg-delete")) { closeDeleteMessage(); return true; }
@@ -2544,6 +2684,7 @@
     if (shown("#chat-actions")) { closeChatActions(); return true; }
     if (shown("#forward-modal")) { $("#forward-modal").classList.add("hidden"); return true; }
     if (shown("#modal")) { $("#modal").classList.add("hidden"); return true; }
+    if (shown("#pchannel-modal")) { $("#pchannel-modal").classList.add("hidden"); return true; }
     if (shown("#channels-modal")) { $("#channels-modal").classList.add("hidden"); return true; }
     if (shown("#attach-menu")) { $("#attach-menu").classList.add("hidden"); return true; }
     return includeChat ? closeChat() : false; // «Назад» в конце закрывает чат, Escape — нет
@@ -2552,8 +2693,8 @@
 
   // Верхнее (последнее открытое) окно — чтобы Tab не выпускал из него фокус.
   function topDialog() {
-    const order = ["#search-all-panel", "#settings-panel", "#search-modal", "#forward-modal",
-                   "#modal", "#channels-modal", "#msg-actions", "#msg-delete", "#chat-actions", "#leave-chat"];
+    const order = ["#search-all-panel", "#settings-panel", "#admin-panel", "#search-modal", "#forward-modal",
+                   "#pchannel-modal", "#modal", "#channels-modal", "#msg-actions", "#msg-delete", "#chat-actions", "#leave-chat"];
     for (const sel of order) {
       const el = $(sel);
       if (el && !el.classList.contains("hidden")) return el;
@@ -2605,6 +2746,7 @@
   const ctx = {
     $, state, api, toast, esc, initials, avatarTag, paintAvatar, otherMember, otherMembers,
     chatSubtitle, msgPreview, fmtTime, dayLabel, listTime, plural,
+    BELL_SVG, BELL_OFF_SVG, paintChatMute,
     openChat, openChatAt, loadMessageContext, jumpToMessage, openForward,
     reloadChats, upsertChat, renderChatList, renderMessages, appendMessage, saveScroll,
     showEmptyPane, closeChat, logout, resizeAvatarFile,

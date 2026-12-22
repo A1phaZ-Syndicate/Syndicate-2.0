@@ -1,11 +1,13 @@
-/* Syndicate — настройки отображения: размер текста и плотный список чатов (6.28).
+/* Syndicate — настройки отображения: размер текста, плотный список чатов (6.28) и тема оформления (6.40).
    Хранятся на устройстве (localStorage, ключ syndicate_settings) и применяются
    ещё до первой отрисовки: модуль выполняется раньше app.js. */
 (() => {
   "use strict";
   const KEY = "syndicate_settings";
   const SIZES = ["normal", "large", "xlarge"];
-  const DEFAULTS = { textSize: "normal", compact: false };
+  // 6.40: темы оформления — одна семья «Синдикат», четыре характера
+  const THEMES = ["brutal", "femme", "youth", "boss"];
+  const DEFAULTS = { textSize: "normal", compact: false, theme: "brutal" };
 
   function read() {
     try {
@@ -14,6 +16,7 @@
       return {
         textSize: SIZES.includes(raw.textSize) ? raw.textSize : DEFAULTS.textSize,
         compact: !!raw.compact,
+        theme: THEMES.includes(raw.theme) ? raw.theme : DEFAULTS.theme,
       };
     } catch (_) {
       return Object.assign({}, DEFAULTS);
@@ -23,6 +26,7 @@
   function apply(settings) {
     const root = document.documentElement;
     root.setAttribute("data-text-size", settings.textSize || "normal");
+    root.setAttribute("data-theme", THEMES.includes(settings.theme) ? settings.theme : DEFAULTS.theme);
     root.classList.toggle("compact-list", !!settings.compact);
   }
 
@@ -41,6 +45,9 @@
       });
       const compact = $("#settings-compact");
       if (compact) compact.checked = !!current.compact;
+      document.querySelectorAll('#settings-panel input[name="theme"]').forEach((input) => {
+        input.checked = input.value === current.theme;
+      });
     }
 
     function save(next) {
@@ -76,6 +83,8 @@
         save(Object.assign({}, current, { textSize: t.value }));
       } else if (t && t.id === "settings-compact") {
         save(Object.assign({}, current, { compact: !!t.checked }));
+      } else if (t && t.name === "theme" && THEMES.includes(t.value)) {
+        save(Object.assign({}, current, { theme: t.value }));
       }
     });
 
@@ -83,7 +92,7 @@
       if (panel && !panel.classList.contains("hidden")) { close(); return true; }
       return false;
     } });
-    ctx.settings = { get: () => Object.assign({}, current), apply, read };
+    ctx.settings = { get: () => Object.assign({}, current), apply, read, THEMES };
   }
 
   (window.SynModules = window.SynModules || []).push({ name: "settings", install });

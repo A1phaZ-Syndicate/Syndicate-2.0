@@ -2,23 +2,25 @@
    Держит оболочку приложения в кеше и принимает push-уведомления, когда приложение закрыто.
    Данные чатов НЕ кешируем — они всегда с сервера (их кеширует сам клиент в localStorage).
 
-   Быстрая загрузка: файлы с номером версии (/static/app.js?v=6.28) не меняются —
+   Быстрая загрузка: файлы с номером версии (/static/app.js?v=6.42) не меняются —
    отдаём их из кеша сразу, без ожидания сети. Страницу показываем из кеша,
    а свежую версию подтягиваем в фоне (она пригодится при следующем открытии). */
-const CACHE = "syndicate-shell-v25";
+const CACHE = "syndicate-shell-v39";
 // Фото из переписки: держим последние 10 штук, чтобы чат открывался с теми же
 // картинками сразу, без ожидания сети (и работал в метро/лифте).
 const MEDIA_CACHE = "syndicate-media-v1";
 const MEDIA_LIMIT = 10;
 const SHELL = [
   "/",
-  "/static/style.css?v=6.28",
-  "/static/js/media.js?v=6.28",
-  "/static/js/search.js?v=6.28",
-  "/static/js/groups.js?v=6.28",
-  "/static/js/settings.js?v=6.28",
-  "/static/js/badge.js?v=6.28",
-  "/static/app.js?v=6.28",
+  "/static/style.css?v=6.42",
+  "/static/js/media.js?v=6.42",
+  "/static/js/search.js?v=6.42",
+  "/static/js/groups.js?v=6.42",
+  "/static/js/settings.js?v=6.42",
+  "/static/js/badge.js?v=6.42",
+  "/static/js/admin.js?v=6.42",
+  "/static/js/channels.js?v=6.42",
+  "/static/app.js?v=6.42",
   "/manifest.webmanifest",
   "/static/icons/icon-192.png",
   "/static/icons/icon-512.png",

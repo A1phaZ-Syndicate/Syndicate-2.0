@@ -21,6 +21,7 @@ const chanNews = {
   id: 10, type: 'group', is_channel: true, title: '📰 Новости', channel_about: 'Главное из лент',
   members: [me, bot], unread: 0, last_read_id: 0, pinned: false, muted: false,
   created_by: 99, my_role: 'member',
+  avatar: '/api/channel-avatar/news?v=1',
   last_message: { id: 100, chat_id: 10, user_id: 99, text: 'Заголовок', created_at: 1767000300, author_name: 'Новости · Синдикат', author_color: '#b3475a' },
   created_at: 1764000000,
 };
@@ -28,6 +29,7 @@ const chanMemes = {
   id: 11, type: 'group', is_channel: true, title: '😄 Мемы', channel_about: 'Мемы и анекдоты',
   members: [me, bot, bob], unread: 0, last_read_id: 0, pinned: false, muted: false,
   created_by: 1, my_role: 'admin',
+  avatar: '/api/channel-avatar/memes?v=1',
   last_message: { id: 101, chat_id: 11, user_id: 99, text: '', created_at: 1767000200, author_name: 'Мемы · Синдикат', author_color: '#b8862a', media: { kind: 'image', url: '/api/media/abc' } },
   created_at: 1764000000,
 };
@@ -38,9 +40,9 @@ const group = {
   created_at: 1764000000,
 };
 const catalog = [
-  { id: 10, title: '📰 Новости', about: 'Главное из лент', joined: true, muted: false, subscribers: 5, last_message: null },
-  { id: 11, title: '😄 Мемы', about: 'Мемы и анекдоты', joined: true, muted: false, subscribers: 5, last_message: null },
-  { id: 14, title: '⚽ Спорт', about: 'Футбол, хоккей, бокс', joined: false, muted: false, subscribers: 5, last_message: null },
+  { id: 10, title: '📰 Новости', about: 'Главное из лент', joined: true, muted: false, subscribers: 5, avatar: '/api/channel-avatar/news?v=1', last_message: null },
+  { id: 11, title: '😄 Мемы', about: 'Мемы и анекдоты', joined: true, muted: false, subscribers: 5, avatar: '/api/channel-avatar/memes?v=1', last_message: null },
+  { id: 14, title: '⚽ Спорт', about: 'Футбол, хоккей, бокс', joined: false, muted: false, subscribers: 5, avatar: '/api/channel-avatar/sport?v=1', last_message: null },
 ];
 
 const calls = [];
@@ -81,6 +83,11 @@ const click = (el) => el.dispatchEvent(new window.MouseEvent('click', { bubbles:
   const groupRow = rows.find((r) => r.textContent.includes('Банда'));
   res.push(['каналы в списке чатов есть', !!newsRow && !!memesRow]);
   res.push(['у канала в списке значок 📢', !!newsRow.querySelector('.row-chan')]);
+  // 6.31: у тематического канала в списке — рисованный герб вместо инициалов.
+  const newsAv = newsRow.querySelector('.avatar');
+  res.push(['у канала в списке — аватарка-герб', !!newsAv && newsAv.classList.contains('has-photo')
+    && (newsAv.style.backgroundImage || '').includes('/api/channel-avatar/news')]);
+  res.push(['у обычной группы герба нет', !groupRow.querySelector('.avatar').classList.contains('has-photo')]);
   res.push(['у обычной группы значка 📢 нет', !!groupRow && !groupRow.querySelector('.row-chan')]);
 
   // Канал, где я обычный подписчик: писать нельзя.
@@ -98,17 +105,21 @@ const click = (el) => el.dispatchEvent(new window.MouseEvent('click', { bubbles:
 
   // 6.25: колокольчик уведомлений в шапке открытого канала
   const bell = doc.querySelector('#btn-chat-mute');
-  res.push(['в шапке чата есть колокольчик уведомлений', !!bell && bell.textContent === '🔔']);
+  // 6.32: колокольчик — SVG-значок, а не эмодзи: эмодзи съезжал из центра рамки.
+  res.push(['в шапке чата есть колокольчик уведомлений', !!bell && !!bell.querySelector('svg.icon-bell')
+    && !bell.classList.contains('off')]);
   click(bell);
   await wait(80);
   res.push(['клик по колокольчику шлёт PUT настроек с muted:true',
     calls.some((c) => c[1] === 'PUT' && c[0].endsWith('/api/chats/10/settings') && c[2].includes('"muted":true'))]);
-  res.push(['после отключения колокольчик стал 🔕', doc.querySelector('#btn-chat-mute').textContent === '🔕']);
+  res.push(['после отключения колокольчик стал перечёркнутым', doc.querySelector('#btn-chat-mute').classList.contains('off')
+    && !!doc.querySelector('#btn-chat-mute svg.icon-bell-off')]);
   res.push(['в списке у канала появился значок «без звука»', !!doc.querySelector('#chat-list .row .row-mute')]);
   click(doc.querySelector('#btn-chat-mute'));
   await wait(80);
   res.push(['повторный клик возвращает уведомления (muted:false)',
-    doc.querySelector('#btn-chat-mute').textContent === '🔔'
+    !doc.querySelector('#btn-chat-mute').classList.contains('off')
+    && !!doc.querySelector('#btn-chat-mute svg.icon-bell')
     && calls.some((c) => c[1] === 'PUT' && c[0].endsWith('/api/chats/10/settings') && c[2].includes('"muted":false'))]);
   res.push(['после возврата значка «без звука» в списке нет', !doc.querySelector('#chat-list .row .row-mute')]);
 
@@ -132,6 +143,10 @@ const click = (el) => el.dispatchEvent(new window.MouseEvent('click', { bubbles:
   const modal = doc.querySelector('#channels-modal');
   res.push(['каталог каналов открылся', !modal.classList.contains('hidden')]);
   const items = [...doc.querySelectorAll('#channels-list .row')];
+  // 6.31: в каталоге у каналов — те же гербы
+  const catAv = items.find((r) => r.textContent.includes('Новости')).querySelector('.avatar');
+  res.push(['в каталоге у канала — герб', !!catAv && catAv.classList.contains('has-photo')
+    && (catAv.style.backgroundImage || '').includes('/api/channel-avatar/news')]);
   res.push(['в каталоге три канала', items.length === 3]);
   res.push(['видно, на что уже подписан', items[0].textContent.includes('подписан')]);
   const sportRow = items.find((r) => r.textContent.includes('Спорт'));
@@ -139,13 +154,15 @@ const click = (el) => el.dispatchEvent(new window.MouseEvent('click', { bubbles:
   // 6.25: у канала в каталоге — свой колокольчик уведомлений
   const newsCatRow = items.find((r) => r.textContent.includes('Новости'));
   const catBell = newsCatRow.querySelector('.chan-mute');
-  res.push(['у подписанного канала в каталоге есть колокольчик', !!catBell && catBell.textContent === '🔔']);
+  res.push(['у подписанного канала в каталоге есть колокольчик', !!catBell && !!catBell.querySelector('svg.icon-bell')
+    && !catBell.classList.contains('off')]);
   res.push(['у неподписанного канала колокольчика нет', !sportRow.querySelector('.chan-mute')]);
   click(catBell);
   await wait(80);
   res.push(['колокольчик в каталоге шлёт PUT настроек с muted:true',
     calls.some((c) => c[1] === 'PUT' && c[0].endsWith('/api/chats/10/settings') && c[2].includes('"muted":true'))]);
-  res.push(['после клика в каталоге колокольчик стал 🔕', catBell.textContent === '🔕']);
+  res.push(['после клика в каталоге колокольчик стал перечёркнутым', catBell.classList.contains('off')
+    && !!catBell.querySelector('svg.icon-bell-off')]);
   res.push(['каталог остался открыт, канал не открылся', !modal.classList.contains('hidden')
     && doc.querySelector('#chat-title').textContent === 'Банда']);
   res.push(['в списке чатов канал помечен «без звука»', !!doc.querySelector('#chat-list .row .row-mute')]);

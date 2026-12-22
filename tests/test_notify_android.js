@@ -153,6 +153,20 @@ const click = (win, el) => el.dispatchEvent(new win.MouseEvent('click', { bubble
     res.push(['нажатие «Включить уведомления» просит FCM-токен у приложения', asked > before]);
   }
 
+  // 11. APK 1.6: в оболочке есть мост setBadge и он вызывается из веба (счётчик на иконке).
+  {
+    const main = fs.readFileSync(path.join(ROOT, 'android/app/src/main/java/ai/syntx/syndicate/MainActivity.java'), 'utf8');
+    const notif = fs.readFileSync(path.join(ROOT, 'android/app/src/main/java/ai/syntx/syndicate/Notifications.java'), 'utf8');
+    res.push(['в APK есть мост SyndicateAndroid.setBadge(int)', /@JavascriptInterface\s+public void setBadge\(int/.test(main)]);
+    res.push(['setBadge рисует число на иконке (setNumber)', notif.includes('setNumber(n)') && notif.includes('setShowBadge(true)')]);
+    let got = null;
+    const { window } = makeDom({ setBadge: (n) => { got = n; } }, { enabled: true, my_devices: 1 });
+    await wait(400);
+    res.push(['веб вызывает SyndicateAndroid.setBadge при старте', got === 0]);
+    const g = window.SynModules && window.SynModules.find((m) => m.name === 'badge');
+    res.push(['модуль badge установлен', !!g]);
+  }
+
   const failed = res.filter((r) => !r[1]);
   res.forEach((r) => console.log((r[1] ? '✓ ' : '✗ ') + r[0]));
   console.log(failed.length ? `\nПРОВАЛЕНО: ${failed.length}` : '\nВСЕ ПРОВЕРКИ ПРОЙДЕНЫ: ' + res.length);

@@ -117,18 +117,20 @@ const messagesPosts = (calls) => calls.filter((c) => c[1] === 'POST' && /\/messa
     push('модули подключаются по порядку перед app.js',
       JSON.stringify(rel) === JSON.stringify([
         'static/js/media.js', 'static/js/search.js', 'static/js/groups.js',
-        'static/js/settings.js', 'static/js/badge.js', 'static/app.js']));
+        'static/js/settings.js', 'static/js/badge.js', 'static/js/admin.js',
+        'static/js/channels.js', 'static/app.js']));
     const html = fs.readFileSync(path.join(ROOT, 'static/index.html'), 'utf8');
-    push('скрипты и стиль — с версией 6.28', (html.match(/\?v=6\.28/g) || []).length >= 7 && !html.includes('?v=6.27'));
+    push('скрипты и стиль — с версией 6.39', (html.match(/\?v=6\.39/g) || []).length >= 9 && !html.includes('?v=6.32'));
     const sw = fs.readFileSync(path.join(ROOT, 'static/sw.js'), 'utf8');
-    push('service worker: оболочка v25 с модулями',
-      sw.includes('syndicate-shell-v25') && sw.includes('/static/js/search.js?v=6.28') && sw.includes('/static/js/badge.js?v=6.28'));
-    push('app.js стал легче (в 6.27 было 122 410 байт)', fs.statSync(path.join(ROOT, 'static/app.js')).size < 122000);
+    push('service worker: оболочка v36 с модулями',
+      sw.includes('syndicate-shell-v36') && sw.includes('/static/js/search.js?v=6.39') && sw.includes('/static/js/badge.js?v=6.39')
+      && sw.includes('/static/js/admin.js?v=6.39') && sw.includes('/static/js/channels.js?v=6.39'));
+    push('app.js не толще 134 000 байт (6.38 — 131 056, 6.39 — 127 736: каталог каналов переехал в channels.js)', fs.statSync(path.join(ROOT, 'static/app.js')).size < 134000);
     const env = makeEnv();
     await wait(150);
     const names = (env.window.SynModules || []).map((m) => m.name);
-    push('все пять модулей зарегистрировались', ['media', 'search', 'groups', 'settings', 'badge'].every((n) => names.includes(n)));
-    push('версия клиента 6.28', env.window.__syndicateVersion === '6.28');
+    push('все шесть модулей зарегистрировались', ['media', 'search', 'groups', 'settings', 'badge', 'channels'].every((n) => names.includes(n)));
+    push('версия клиента 6.39', env.window.__syndicateVersion === '6.39');
   }
 
   // ---------- 1. настройки отображения ----------

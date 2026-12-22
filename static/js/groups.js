@@ -35,6 +35,11 @@
     async function manageGroup() {
       const chat = state.chats.find((c) => c.id === state.activeId);
       if (!chat || chat.type !== "group") return;
+      // 6.39: у тематического канала «⋯» в шапке — это управление каналом (личным), а не меню группы.
+      if (chat.is_channel) {
+        if (ctx.channels && typeof ctx.channels.manage === "function") ctx.channels.manage(chat);
+        return;
+      }
       const admin = chat.created_by === state.me.id || chat.my_role === "admin";
       const actions = admin ? "1 — переименовать\n2 — добавить участника\n3 — удалить участника\n4 — права администратора\n5 — выбрать/сменить аватар\n6 — убрать аватар\n7 — ссылка-приглашение\n8 — отозвать ссылку-приглашение" : "1 — список участников";
       const choice = window.prompt(`Группа «${chat.title}»\nУчастники: ${chat.members.map((m) => m.display_name + (m.role === "admin" ? " (админ)" : "")).join(", ")}\n\n${actions}`);

@@ -19,6 +19,9 @@ final class Notifications {
     static final int GOLD = 0xFFC9A227;
 
     private static final int NOTIFICATION_ID = 2001;
+    /** Канал для счётчика непрочитанных на иконке (без звука и вибрации). */
+    static final String BADGE_CHANNEL_ID = "syndicate_badge";
+    private static final int BADGE_NOTIFICATION_ID = 2002;
 
     private Notifications() {
     }
@@ -66,6 +69,60 @@ final class Notifications {
 
         try {
             manager.notify(NOTIFICATION_ID, builder.build());
+        } catch (Exception ignored) {
+        }
+    }
+
+    /**
+     * Счётчик непрочитанных на иконке приложения (интерфейс 6.28).
+     * На Android 8+ число на значке рисует лаунчер по notification.setNumber();
+     * держим тихое (IMPORTANCE_MIN) уведомление-носитель. count = 0 — убираем.
+     */
+    static void setBadge(Context context, int count) {
+        NotificationManager manager =
+                (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (manager == null) return;
+        int n = Math.max(0, count);
+        if (n == 0) {
+            try {
+                manager.cancel(BADGE_NOTIFICATION_ID);
+            } catch (Exception ignored) {
+            }
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            if (manager.getNotificationChannel(BADGE_CHANNEL_ID) == null) {
+                NotificationChannel channel = new NotificationChannel(
+                        BADGE_CHANNEL_ID, "Непрочитанные", NotificationManager.IMPORTANCE_MIN);
+                channel.setDescription("Число непрочитанных сообщений на иконке приложения");
+                channel.setShowBadge(true);
+                channel.setSound(null, null);
+                channel.enableVibration(false);
+                manager.createNotificationChannel(channel);
+            }
+        }
+
+        Intent open = new Intent(context, MainActivity.class);
+        open.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            flags |= PendingIntent.FLAG_IMMUTABLE;
+        }
+        PendingIntent pending = PendingIntent.getActivity(context, 1, open, flags);
+
+        Notification.Builder builder = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                ? new Notification.Builder(context, BADGE_CHANNEL_ID)
+                : new Notification.Builder(context);
+        builder.setContentTitle("Синдикат")
+                .setContentText("Непрочитанных: " + n)
+                .setSmallIcon(android.R.drawable.stat_notify_chat)
+                .setNumber(n)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setContentIntent(pending)
+                .setColor(GOLD);
+        try {
+            manager.notify(BADGE_NOTIFICATION_ID, builder.build());
         } catch (Exception ignored) {
         }
     }
