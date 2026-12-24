@@ -11,6 +11,7 @@ import android.app.NotificationManager;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.media.MediaRecorder;
 import android.net.Uri;
 import android.provider.Settings;
 import android.os.Build;
@@ -20,6 +21,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.text.InputType;
 import android.util.TypedValue;
+import android.util.Base64;
 import android.view.Gravity;
 import android.view.Menu;
 import android.view.MenuItem;
@@ -48,6 +50,7 @@ import com.google.firebase.messaging.FirebaseMessaging;
 
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
 import java.net.URL;
@@ -145,6 +148,36 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void requestMicrophone() {
             runOnUiThread(() -> askMicrophoneInteractive());
+        }
+
+        /** 6.63: запись голосового родным диктофоном Android (без WebView getUserMedia): "ok" | "denied" | "error:…". */
+        @JavascriptInterface
+        public String startRecording() {
+            return MainActivity.this.startRecording();
+        }
+
+        /** 6.63: остановить запись: "ok" | "short" (слишком короткая) | "none". */
+        @JavascriptInterface
+        public String stopRecording() {
+            return MainActivity.this.stopRecording();
+        }
+
+        /** 6.63: записанный звук в base64 (audio/mp4, AAC). */
+        @JavascriptInterface
+        public String readRecording() {
+            return MainActivity.this.readRecording();
+        }
+
+        /** 6.63: удалить записанный файл после отправки/отмены. */
+        @JavascriptInterface
+        public void releaseRecording() {
+            MainActivity.this.releaseRecording();
+        }
+
+        /** 6.63: отменить запись (кнопка «Отменить»). */
+        @JavascriptInterface
+        public void cancelRecording() {
+            MainActivity.this.cancelRecording();
         }
 
         /** Точное состояние: "on" | "off" (ещё не спрашивали) | "denied" | "channel". */
@@ -530,6 +563,132 @@ public class MainActivity extends Activity {
             web.evaluateJavascript(
                     "window.__syndicateMicDone&&window.__syndicateMicDone('" + state + "');", null);
         });
+    }
+
+    // ------------------------------------------------------------- голосовые: запись без WebView (6.63)
+
+    private MediaRecorder audioRecorder;
+    private String audioRecorderPath;
+    private final Object audioLock = new Object();
+
+    /**
+     * 6.63: в приложении голосовые пишем сами, через android.media.MediaRecorder, а не через
+     * navigator.mediaDevices.getUserMedia в WebView: в WebView на части телефонов он падает с
+     * NotReadableError («микрофон занят»), хотя никто микрофон не держит. Родной диктофон работает
+     * всегда, пока приложение на экране и есть разрешение RECORD_AUDIO.
+     */
+    private String startRecording() {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            return "denied";
+        }
+        synchronized (audioLock) {
+            stopRecorderLocked();   // на случай, если прошлая запись не была закрыта
+            final String[] result = {"error"};
+            final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+            runOnUiThread(() -> {
+                try {
+                    File dir = new File(getCacheDir(), "voice");
+                    if (!dir.exists()) dir.mkdirs();
+                    File out = new File(dir, "voice_" + System.currentTimeMillis() + ".m4a");
+                    MediaRecorder r = new MediaRecorder();
+                    r.setAudioSource(MediaRecorder.AudioSource.MIC);
+                    r.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4);
+                    r.setAudioEncoder(MediaRecorder.AudioEncoder.AAC);
+                    r.setAudioEncodingBitRate(64000);
+                    r.setAudioSamplingRate(44100);
+                    r.setAudioChannels(1);
+                    r.setOutputFile(out.getAbsolutePath());
+                    r.prepare();
+                    r.start();
+                    audioRecorder = r;
+                    audioRecorderPath = out.getAbsolutePath();
+                    result[0] = "ok";
+                } catch (Exception e) {
+                    try { if (audioRecorder != null) { audioRecorder.reset(); audioRecorder.release(); } } catch (Exception ignored) {}
+                    audioRecorder = null;
+                    deleteRecordingFile();
+                    result[0] = "error:" + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage());
+                } finally {
+                    latch.countDown();
+                }
+            });
+            try { latch.await(6, java.util.concurrent.TimeUnit.SECONDS); } catch (InterruptedException ignored) {}
+            return result[0];
+        }
+    }
+
+    private String stopRecording() {
+        synchronized (audioLock) {
+            if (audioRecorder == null) return "none";
+            try {
+                audioRecorder.stop();
+                return "ok";
+            } catch (Exception e) {
+                // MediaRecorder.stop() бросает RuntimeException, если запись слишком короткая
+                deleteRecordingFile();
+                return "short";
+            } finally {
+                try { audioRecorder.reset(); audioRecorder.release(); } catch (Exception ignored) {}
+                audioRecorder = null;
+            }
+        }
+    }
+
+    private String readRecording() {
+        synchronized (audioLock) {
+            if (audioRecorderPath == null) return "";
+            File f = new File(audioRecorderPath);
+            if (!f.exists() || f.length() <= 0L || f.length() > 8L * 1024L * 1024L) return "";
+            try (FileInputStream in = new FileInputStream(f)) {
+                byte[] buf = new byte[(int) f.length()];
+                int off = 0;
+                while (off < buf.length) {
+                    int n = in.read(buf, off, buf.length - off);
+                    if (n < 0) break;
+                    off += n;
+                }
+                if (off <= 0) return "";
+                if (off != buf.length) {
+                    byte[] cut = new byte[off];
+                    System.arraycopy(buf, 0, cut, 0, off);
+                    buf = cut;
+                }
+                return Base64.encodeToString(buf, Base64.NO_WRAP);
+            } catch (Exception e) {
+                return "";
+            }
+        }
+    }
+
+    private void releaseRecording() {
+        synchronized (audioLock) {
+            if (audioRecorder != null) stopRecorderLocked();
+            deleteRecordingFile();
+        }
+    }
+
+    private void cancelRecording() {
+        synchronized (audioLock) {
+            stopRecorderLocked();
+            deleteRecordingFile();
+        }
+    }
+
+    private void stopRecorderLocked() {
+        if (audioRecorder == null) return;
+        try { audioRecorder.stop(); } catch (Exception ignored) {}
+        try { audioRecorder.reset(); audioRecorder.release(); } catch (Exception ignored) {}
+        audioRecorder = null;
+    }
+
+    private void deleteRecordingFile() {
+        try {
+            if (audioRecorderPath != null) {
+                File f = new File(audioRecorderPath);
+                if (f.exists()) f.delete();
+            }
+        } catch (Exception ignored) {}
+        audioRecorderPath = null;
     }
 
     private void openAppSettings() {
@@ -1049,6 +1208,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        cancelRecording();   // 6.63: при закрытии приложения отпускаем микрофон
         if (web != null) {
             root.removeView(web);
             web.destroy();
