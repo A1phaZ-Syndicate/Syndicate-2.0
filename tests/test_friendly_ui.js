@@ -291,6 +291,111 @@ const check = (name, good) => results.push([name, !!good]);
       java.includes('activityResumed') && java.includes('pendingMicResult') && java.includes('deliverMicResult(mic)'));
     check('6.62: onResume будит WebView и отдаёт отложенный ответ', /web\.onResume\(\);\s*\n\s*web\.resumeTimers\(\)/.test(java));
     check('6.62: двойное нажатие 🎤 защищено флагом startingVoice', java.includes('startingVoice') === false);
+    check('6.63: в MainActivity есть родная запись — MediaRecorder, startRecording/stopRecording/readRecording',
+      java.includes('android.media.MediaRecorder') && /private String startRecording\(/.test(java)
+      && /private String stopRecording\(/.test(java) && /private String readRecording\(/.test(java));
+    check('6.63: мост SyndicateAndroid отдаёт запись в страницу (startRecording/stopRecording/readRecording/cancelRecording)',
+      /@JavascriptInterface\s+public String startRecording\(\)/.test(java)
+      && /@JavascriptInterface\s+public String stopRecording\(\)/.test(java)
+      && /@JavascriptInterface\s+public String readRecording\(\)/.test(java)
+      && /@JavascriptInterface\s+public void cancelRecording\(\)/.test(java));
+  }
+  // ---------- 11d. 6.63: голосовые в приложении — родной диктофон Android ----------
+  {
+    const env = makeEnv();
+    const { doc, window } = env;
+    await wait(150);
+    click(env, doc.querySelector('#chat-list .row[data-chat-id="1"]'));
+    await wait(120);
+    let startCalls = 0, stopCalls = 0, readCalls = 0, releaseCalls = 0, cancelCalls = 0, gum = 0;
+    window.SyndicateAndroid = {
+      microphoneState: () => 'granted',
+      requestMicrophone: () => {},
+      startRecording: () => { startCalls += 1; return 'ok'; },
+      stopRecording: () => { stopCalls += 1; return 'ok'; },
+      readRecording: () => { readCalls += 1; return 'YWJj'; },
+      releaseRecording: () => { releaseCalls += 1; },
+      cancelRecording: () => { cancelCalls += 1; },
+    };
+    Object.defineProperty(window.navigator, 'mediaDevices', {
+      configurable: true,
+      value: { getUserMedia: () => { gum += 1; return Promise.reject(new Error('should not be called')); } },
+    });
+    click(env, doc.querySelector('#composer-voice'));
+    await wait(60);
+    check('6.63: 🎤 в приложении зовёт родной диктофон (startRecording), а не getUserMedia',
+      startCalls === 1 && gum === 0);
+    check('6.63: пока идёт запись — видно индикатор «Запись…» и кнопка подсвечена',
+      !doc.querySelector('#voice-rec').classList.contains('hidden')
+      && doc.querySelector('#composer-voice').classList.contains('recording')
+      && /Запись…/.test(doc.querySelector('#voice-rec-text').textContent));
+    click(env, doc.querySelector('#composer-voice'));
+    await wait(80);
+    check('6.63: второе нажатие 🎤 останавливает родную запись и читает файл',
+      stopCalls === 1 && readCalls === 1 && releaseCalls === 1);
+    check('6.63: запись уходит в чат как голосовое (voice=1)',
+      env.calls.some((c) => /\/api\/chats\/1\/files\?/.test(c[0]) && /voice=1/.test(c[0])));
+    check('6.63: после отправки индикатор записи скрыт', doc.querySelector('#voice-rec').classList.contains('hidden'));
+  }
+  {
+    const env = makeEnv();
+    const { doc, window } = env;
+    await wait(150);
+    click(env, doc.querySelector('#chat-list .row[data-chat-id="1"]'));
+    await wait(120);
+    let cancelCalls = 0;
+    window.SyndicateAndroid = {
+      microphoneState: () => 'granted',
+      requestMicrophone: () => {},
+      startRecording: () => 'ok',
+      stopRecording: () => 'ok',
+      readRecording: () => 'YWJj',
+      releaseRecording: () => {},
+      cancelRecording: () => { cancelCalls += 1; },
+    };
+    click(env, doc.querySelector('#composer-voice'));
+    await wait(60);
+    click(env, doc.querySelector('#voice-cancel'));
+    await wait(40);
+    check('6.63: «Отменить» отменяет родную запись и ничего не отправляет',
+      cancelCalls === 1 && !env.calls.some((c) => /\/files\?/.test(c[0])));
+  }
+  {
+    const env = makeEnv();
+    const { doc, window } = env;
+    await wait(150);
+    click(env, doc.querySelector('#chat-list .row[data-chat-id="1"]'));
+    await wait(120);
+    window.SyndicateAndroid = {
+      microphoneState: () => 'granted',
+      requestMicrophone: () => {},
+      startRecording: () => 'error:busy',
+      stopRecording: () => 'ok',
+      readRecording: () => '',
+    };
+    let gum = 0;
+    Object.defineProperty(window.navigator, 'mediaDevices', {
+      configurable: true,
+      value: { getUserMedia: () => { gum += 1; return Promise.reject(Object.assign(new Error('denied'), { name: 'NotAllowedError' })); } },
+    });
+    click(env, doc.querySelector('#composer-voice'));
+    await wait(40);
+    check('6.63: если родная запись не завелась — пробуем старый путь getUserMedia',
+      gum === 1);
+  }
+  {
+    const fs = require('fs');
+    const path = require('path');
+    const root = path.join(__dirname, '..');
+    const html = fs.readFileSync(path.join(root, 'static/index.html'), 'utf8');
+    const css = fs.readFileSync(path.join(root, 'static/style.css'), 'utf8');
+    const btn = (id) => { const m = html.match(new RegExp('<button[^>]*id="' + id + '"[^>]*>([\\s\\S]*?)</button>')); return m ? m[1] : ''; };
+    check('6.63: кнопки формы — целые SVG-иконки, без эмодзи-символа внутри',
+      ['composer-photo', 'composer-emoji', 'composer-voice'].every((id) => /<svg/.test(btn(id)) && !/[\u{1F000}-\u{1FAFF}]/u.test(btn(id))));
+    const sendM = html.match(/<button type="submit" class="send"[^>]*>([\s\S]*?)<\/button>/);
+    check('6.63: кнопка отправки — тоже SVG-иконка', !!sendM && /<svg/.test(sendM[1]) && !/➤/.test(sendM[1]));
+    check('6.63: на кнопках запрещено выделение текста (user-select/touch-callout)',
+      /button[^{]*\{[^}]*-webkit-user-select:\s*none/.test(css) && css.includes('-webkit-touch-callout: none'));
   }
   {
     const env = makeEnv();

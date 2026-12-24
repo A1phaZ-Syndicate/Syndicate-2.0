@@ -1846,3 +1846,21 @@ html[data-theme="light"] .error { color: #a4443a; }
 .side-menu-label { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .side-menu-sep { height: 1px; margin: 4px 6px; background: var(--line-2); }
 .side-actions .side-menu button#btn-logout { color: var(--muted); }
+
+/* ================================================================ 6.63 */
+/* Кнопки — целые иконки (SVG), без символа-текста внутри: долгое нажатие на кнопку на телефоне
+   больше не выделяет её содержимое, а на Android WebView не всплывает выделение текста. */
+button, .composer-photo, .send, .chat-tool, .side-actions button, .row-more, .chan-mute, .ghost {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent;
+}
+.composer-photo svg, .send svg {
+  width: 20px; height: 20px; display: block; pointer-events: none;
+  fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round;
+}
+#composer-voice.recording { color: var(--blood); border-color: var(--blood); }
+#composer-voice.recording svg { stroke: var(--blood); }
+.voice-rec { font-size: 12.5px; }
+#voice-rec-text { flex: 1 1 auto; min-width: 0; }

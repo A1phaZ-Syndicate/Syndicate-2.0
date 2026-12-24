@@ -8,7 +8,7 @@
     const { $, state, api, toast, upsertChat, openChat, appendMessage, renderChatList,
             editMessage } = ctx;
     const media = ctx.media || {};
-    const APP_VERSION = window.__syndicateVersion || "6.62";
+    const APP_VERSION = window.__syndicateVersion || "6.63";
     const ONB_PREFIX = "syndicate_onboarded_";
     const WHATS_PREFIX = "syndicate_whatsnew_";
 
@@ -114,7 +114,15 @@
     const voiceText = $("#voice-rec-text");
     let rec = null;   // { recorder, stream, chunks, startedAt, timer, cancelled, mime }
 
-    if (!window.MediaRecorder) {
+    // 6.63: в приложении запись идёт родным диктофоном Android (мост MainActivity), даже если в
+    // WebView нет MediaRecorder — поэтому кнопку записи там не прячем.
+    function nativeRecAvailable() {
+      const app = androidApp();
+      return !!(app && typeof app.startRecording === "function" && typeof app.stopRecording === "function"
+        && typeof app.readRecording === "function");
+    }
+
+    if (!window.MediaRecorder && !nativeRecAvailable()) {
       voiceBtn?.classList.add("hidden");   // совсем старый браузер — записывать нечем
     }
 
@@ -192,10 +200,39 @@
       rec = null;
       cur.cancelled = !!cancel;
       clearInterval(cur.timer);
-      try { cur.recorder.stop(); } catch (_) {}
-      try { cur.stream.getTracks().forEach((t) => t.stop()); } catch (_) {}
       voiceBtn?.classList.remove("recording");
       voiceRec?.classList.add("hidden");
+      // 6.63: родная запись приложения — файл читаем через мост и отправляем как Blob (audio/mp4)
+      if (cur.native) {
+        const app = androidApp();
+        if (cancel) {
+          try { app && app.cancelRecording && app.cancelRecording(); } catch (_) {}
+          return;
+        }
+        let state = "none";
+        try { state = app.stopRecording(); } catch (_) { state = "error"; }
+        if (state === "short" || state === "none") {
+          try { app && app.releaseRecording && app.releaseRecording(); } catch (_) {}
+          toast("Запись слишком короткая — нажми 🎤, говори и ещё раз нажми 🎤");
+          return;
+        }
+        let b64 = "";
+        try { b64 = app.readRecording() || ""; } catch (_) { b64 = ""; }
+        try { app && app.releaseRecording && app.releaseRecording(); } catch (_) {}
+        if (!b64) { toast("Запись не получилась — попробуй ещё раз", "error"); return; }
+        let blob = null;
+        try {
+          const bin = atob(b64);
+          const bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+          blob = new Blob([bytes], { type: "audio/mp4" });
+        } catch (_) { blob = null; }
+        if (!blob || !blob.size) { toast("Запись не получилась — попробуй ещё раз", "error"); return; }
+        sendVoice({ chunks: [blob], mime: "audio/mp4", cancelled: false });
+        return;
+      }
+      try { cur.recorder.stop(); } catch (_) {}
+      try { cur.stream.getTracks().forEach((t) => t.stop()); } catch (_) {}
     }
 
     async function sendVoice(cur) {
@@ -258,7 +295,8 @@
         toast("Микрофон работает только по защищённому адресу https://", "error");
         return;
       }
-      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      // 6.63: в приложении родной диктофон работает и без navigator.mediaDevices в WebView
+      if (!nativeRecAvailable() && (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia)) {
         toast("Браузер не даёт доступ к микрофону — открой сайт в Chrome, Safari или в приложении", "error");
         return;
       }
@@ -275,6 +313,33 @@
       if (micPerm === "timeout") {
         toast("Не дождались ответа о доступе к микрофону — нажми 🎤 ещё раз", "error");
         return;
+      }
+      // 6.63: в приложении — родной диктофон Android, без getUserMedia в WebView
+      // (именно он падал с NotReadableError «микрофон занят»).
+      if (nativeRecAvailable()) {
+        const app = androidApp();
+        let started = "";
+        try { started = app.startRecording(); } catch (_) { started = "error"; }
+        if (started === "ok") {
+          const cur = { native: true, startedAt: Date.now(), cancelled: false, timer: null };
+          rec = cur;
+          voiceBtn?.classList.add("recording");
+          voiceRec?.classList.remove("hidden");
+          const tick = () => {
+            const s = Math.floor((Date.now() - cur.startedAt) / 1000);
+            const mm = Math.floor(s / 60), ss = String(s % 60).padStart(2, "0");
+            if (voiceText) voiceText.textContent = `Запись… ${mm}:${ss} — нажми 🎤, чтобы отправить`;
+            if (s >= 120) stopVoice(false);   // голосовое — не длиннее двух минут
+          };
+          tick();
+          cur.timer = setInterval(tick, 500);
+          return;
+        }
+        if (started === "denied") {
+          toast("Микрофон не разрешён — нажми 🎤 ещё раз и выбери «Разрешить» в системном запросе", "error");
+          return;
+        }
+        // родная запись не завелась — пробуем прежний путь через getUserMedia
       }
       let stream;
       try {
@@ -327,6 +392,17 @@
       startVoice();
     });
     $("#voice-cancel")?.addEventListener("click", () => stopVoice(true));
+
+    // 6.63: долгое нажатие на кнопку (в т.ч. в приложении Android) больше не превращается в выделение
+    // текста на кнопке — кнопки теперь целые иконки, а выделение на них запрещено.
+    document.addEventListener("selectstart", (e) => {
+      const t = e.target;
+      if (t && t.closest && t.closest("button")) e.preventDefault();
+    });
+    document.addEventListener("contextmenu", (e) => {
+      const t = e.target;
+      if (t && t.closest && t.closest("button")) e.preventDefault();
+    });
 
     /* ---------- 6. Смена своего пароля — из настроек, без администратора ---------- */
     const pwModal = $("#password-modal");
