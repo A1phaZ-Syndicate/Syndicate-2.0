@@ -162,7 +162,10 @@ def main() -> int:
         "v3.mp4": MP4, "v6.mp4": b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 5000,
     }
 
-    def fake_fetch(url, timeout=12.0):
+    fetch_log = []
+
+    def fake_fetch(url, timeout=12.0, max_bytes=None):
+        fetch_log.append(url)
         if url.startswith("https://t.me/s/"):
             return widget_html().encode("utf-8")
         if url.startswith("https://cdn.example.com/"):
@@ -180,9 +183,12 @@ def main() -> int:
         r = c.post("/api/admin/tg-sources", headers=hb, json={"source": "demo_chan", "channel_key": "news"})
         res.append(("правило demo_chan → Новости добавлено", r.status_code == 200))
         posted = srv._tg_cycle()
-        # 1 (фото) + 2 (альбом: 2 сообщения) + 1 (видео) + 1 (фото без подписи) + 1 (большое фото)
-        # + 1 (видео не влезло → превью картинкой) = 7
-        res.append(("цикл: 7 сообщений (альбом — двумя, видео, посты без подписи, превью)", posted == 7))
+        # 6.43: альбом из нескольких фото/видео — ОДНО сообщение-пост, как в источнике.
+        # 6.47: видео не влезло в лимит — больше НЕ превью-картинкой: пост ждёт повтора (см. раздел 7).
+        # 1 (фото) + 1 (альбом из 2 фото одним сообщением) + 1 (видео) + 1 (фото без подписи)
+        # + 1 (большое фото) = 5; пост 6 (видео не влезло) — на повтор
+        res.append(("цикл: 5 сообщений (альбом — одним постом, видео, посты без подписи; видео не влезло — ждёт повтора)",
+                    posted == 5))
 
         with srv.closing(srv.db()) as conn:
             rows = conn.execute(
@@ -190,23 +196,28 @@ def main() -> int:
                 "LEFT JOIN media md ON md.id = m.media_id WHERE m.chat_id = ? ORDER BY m.id",
                 (news["id"],)).fetchall()
             msgs = [dict(r) for r in rows]
-        res.append(("в канале все 7 сообщений с вложениями", len(msgs) == 7 and all(m["media_id"] for m in msgs)))
+        res.append(("в канале 5 сообщений с вложениями", len(msgs) == 5 and all(m["media_id"] for m in msgs)))
         video_msgs = [m for m in msgs if (m["mime"] or "").startswith("video/")]
         res.append(("видео-пост без подписи сохранён видео (video/mp4)", len(video_msgs) == 1
                     and video_msgs[0]["mime"] == "video/mp4" and video_msgs[0]["msize"] == len(MP4)
                     and video_msgs[0]["text"] == ""))
         with srv.closing(srv.db()) as conn:
-            album_extra = [m for m in msgs if (m["mime"] or "").startswith("image/") and m["msize"] == 200]
+            album_msg = conn.execute(
+                "SELECT m.id, m.text, COUNT(mm.media_id) AS cnt FROM messages m "
+                "JOIN message_media mm ON mm.message_id = m.id WHERE m.chat_id = ? "
+                "GROUP BY m.id", (news["id"],)).fetchall()
             only_photo = [m for m in msgs if (m["mime"] or "").startswith("image/") and m["msize"] == len(PNG_TINY)
                           and m["text"] == ""]
-            extra_w = conn.execute("SELECT width FROM media WHERE id = ?",
-                                   (album_extra[0]["media_id"],)).fetchone()["width"] if album_extra else 0
-        res.append(("второе фото альбома — отдельным сообщением без подписи (32×32)",
-                    len(album_extra) == 1 and album_extra[0]["text"] == "" and extra_w == 32))
+            album_w = [r["width"] for r in conn.execute(
+                "SELECT md.width FROM message_media mm JOIN media md ON md.id = mm.media_id "
+                "WHERE mm.message_id = ? ORDER BY mm.position", (album_msg[0]["id"],)).fetchall()] if album_msg else []
+        res.append(("альбом из двух фото — ОДНО сообщение с подписью и двумя вложениями по порядку (640×480, 32×32)",
+                    len(album_msg) == 1 and album_msg[0]["cnt"] == 2
+                    and album_msg[0]["text"] == "Альбом из двух" and album_w == [640, 32]))
         res.append(("пост только с фото (без подписи) опубликован", len(only_photo) == 1))
-        big_msg = msgs[-1]
-        res.append(("видео не влезло в лимит — пост стал превью-картинкой",
-                    (big_msg["mime"] or "").startswith("image/")))
+        res.append(("видео не влезло в лимит — картинкой не подменяется (поста в канале пока нет)",
+                    not any(m["text"] == "Видео не влезло" for m in msgs)
+                    and not any("thumb6" in u for u in fetch_log)))
         big_rows = [m for m in msgs if m["msize"] == len(big_blob)]
         res.append(("большое фото 2.5 МБ сохранено целиком", len(big_rows) == 1))
         with srv.closing(srv.db()) as conn:
@@ -243,6 +254,23 @@ def main() -> int:
         res.append(("в ленте у сообщения media.kind = video", vmsg["media"]["mime"] == "video/mp4"))
         res.append(("_message_preview для видео — «Видео»",
                     srv._message_preview("", vmsg["media"]) == "Видео"))
+
+        # ---------- 7. 6.47: видео так и не скачалось — пост со ссылкой, а не картинкой ----------
+        for _ in range(srv.FEED_MEDIA_RETRY_LIMIT):
+            srv._tg_cycle()
+        with srv.closing(srv.db()) as conn:
+            rows = conn.execute(
+                "SELECT m.id, m.text, m.media_id, md.mime FROM messages m "
+                "LEFT JOIN media md ON md.id = m.media_id WHERE m.chat_id = ? ORDER BY m.id",
+                (news["id"],)).fetchall()
+            link_msgs = [dict(r) for r in rows if "Видео не влезло" in (r["text"] or "")]
+        res.append(("видео не скачалось за все попытки — пост ушёл текстом со ссылкой на Telegram, без картинки",
+                    len(link_msgs) == 1 and link_msgs[0]["media_id"] is None
+                    and link_msgs[0]["text"].startswith("Видео не влезло")
+                    and ("▶ Видео — смотреть в Telegram: https://t.me/demo_chan/6"
+                         in link_msgs[0]["text"])))
+        res.append(("обложку нескачанного видео как картинку не качали",
+                    not any("thumb6" in u for u in fetch_log)))
     finally:
         srv._fetch_bytes = real_fetch
         srv.FEED_VIDEO_MAX_BYTES = old_timeout_max

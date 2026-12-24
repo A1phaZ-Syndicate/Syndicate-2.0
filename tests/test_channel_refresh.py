@@ -97,7 +97,7 @@ def main() -> int:
     real_fetch = srv._fetch_bytes
     fetched = []
 
-    def fake_fetch(url, timeout=12.0):
+    def fake_fetch(url, timeout=12.0, max_bytes=None):
         if url.startswith("https://t.me/s/"):
             fetched.append(url)
             if state.get("delay"):

@@ -8,6 +8,7 @@
 
   function install(ctx) {
     const { $, api } = ctx;
+    const focusReturn = ctx.focusReturn || ((el) => el && el.focus());
     const panel = $("#search-all-panel");
     const input = $("#search-all-input");
     const results = $("#search-all-results");
@@ -44,7 +45,7 @@
       setKind("all");
       clearResults();
       button?.setAttribute("aria-expanded", "false");
-      if (focusBack) button?.focus();
+      if (focusBack) focusReturn(button);
     }
 
     function open() {

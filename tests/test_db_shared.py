@@ -85,7 +85,10 @@ def main() -> int:
         info = client.get("/healthz").json()
     res.append(("healthz: есть поле journal", info.get("journal") in ("wal", "memory", "delete", "truncate", "persist")))
     res.append(("healthz: есть поле db_ms (число)", isinstance(info.get("db_ms"), int)))
-    res.append(("healthz: web — 6.42", info.get("web") == "6.42"))
+    import re as _re
+    with open(os.path.join(ROOT, "static", "index.html"), encoding="utf-8") as _fh:
+        _web_ver = _re.search(r"app\.js\?v=([0-9.]+)", _fh.read()).group(1)
+    res.append(("healthz: web — как версия в index.html", info.get("web") == _web_ver))
 
     failed = [r for r in res if not r[1]]
     for name, good in res:

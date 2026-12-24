@@ -1,0 +1,343 @@
+/* Syndicate — «дружелюбие» (6.58): онбординг новичка, «Что нового» после обновления,
+   «Избранное» (заметки себе), голосовые сообщения и горячие клавиши.
+   Модуль получает общий контекст из app.js (см. ctx в конце app.js). */
+(() => {
+  "use strict";
+
+  function install(ctx) {
+    const { $, state, api, toast, upsertChat, openChat, appendMessage, renderChatList,
+            editMessage } = ctx;
+    const media = ctx.media || {};
+    const APP_VERSION = window.__syndicateVersion || "6.60";
+    const ONB_PREFIX = "syndicate_onboarded_";
+    const WHATS_PREFIX = "syndicate_whatsnew_";
+
+    /* ---------- 1. Онбординг: три карточки после первого входа ---------- */
+    const onboarding = $("#onboarding");
+    let onbSlide = 0;
+    let onbUser = null;
+
+    function paintOnboarding() {
+      if (!onboarding) return;
+      onboarding.querySelectorAll(".onboarding-slide").forEach((el) => {
+        el.classList.toggle("hidden", Number(el.dataset.slide) !== onbSlide);
+      });
+      const step = $("#onboarding-step");
+      if (step) step.textContent = (onbSlide + 1) + " из 3";
+      const next = $("#onboarding-next");
+      if (next) next.textContent = onbSlide >= 2 ? "Готово" : "Дальше";
+    }
+
+    function finishOnboarding() {
+      if (onbUser != null) {
+        try {
+          localStorage.setItem(ONB_PREFIX + onbUser, "1");
+          sessionStorage.removeItem("syndicate_just_authed");
+        } catch (_) {}
+      }
+      onboarding?.classList.add("hidden");
+      maybeShowWhatsNew();
+    }
+    window.__syndicateFinishOnboarding = finishOnboarding;
+
+    function openOnboarding(uid) {
+      if (!onboarding) return;
+      onbUser = uid;
+      onbSlide = 0;
+      paintOnboarding();
+      onboarding.classList.remove("hidden");
+    }
+
+    $("#onboarding-next")?.addEventListener("click", () => {
+      if (onbSlide >= 2) { finishOnboarding(); return; }
+      onbSlide += 1;
+      paintOnboarding();
+    });
+    $("#onboarding-skip")?.addEventListener("click", finishOnboarding);
+    onboarding?.addEventListener("click", (e) => {
+      const act = e.target.closest("[data-onb-action]");
+      if (!act) return;
+      const what = act.dataset.onbAction;
+      finishOnboarding();
+      if (what === "search") { $("#btn-search-people")?.click(); $("#search")?.focus(); }
+      else if (what === "channels") { $("#btn-channels")?.click(); }
+      else if (what === "notify") { $("#btn-notify")?.click(); }
+    });
+
+    /* ---------- 2. «Что нового» — один раз на версию ---------- */
+    function maybeShowWhatsNew() {
+      const box = $("#whatsnew");
+      if (!box || !state.me) return;
+      let seen = "";
+      try { seen = localStorage.getItem(WHATS_PREFIX + state.me.id) || ""; } catch (_) {}
+      if (seen === APP_VERSION) return;
+      box.classList.remove("hidden");
+    }
+    function hideWhatsNew() {
+      $("#whatsnew")?.classList.add("hidden");
+      if (state.me) {
+        try { localStorage.setItem(WHATS_PREFIX + state.me.id, APP_VERSION); } catch (_) {}
+      }
+    }
+    $("#whatsnew-close")?.addEventListener("click", hideWhatsNew);
+
+    // showApp() в app.js сообщает, кто вошёл (syn:me) — тогда и показываем онбординг/«что нового»
+    window.addEventListener("syn:me", (e) => {
+      const me = e.detail;
+      if (!me) {
+        $("#whatsnew")?.classList.add("hidden");
+        onboarding?.classList.add("hidden");
+        return;
+      }
+      let done = "";
+      let justAuthed = false;
+      try {
+        done = localStorage.getItem(ONB_PREFIX + me.id) || "";
+        justAuthed = sessionStorage.getItem("syndicate_just_authed") === String(me.id);
+      } catch (_) {}
+      if (!done && justAuthed) openOnboarding(me.id);
+      else maybeShowWhatsNew();
+    });
+
+    /* ---------- 3. «Избранное» — заметки себе (личный чат с самим собой) ---------- */
+    $("#btn-saved")?.addEventListener("click", async () => {
+      if (!state.me) return;
+      try {
+        const chat = await api("/api/chats/direct/" + state.me.id, { method: "POST" });
+        if (chat && chat.id) { upsertChat(chat); renderChatList(); openChat(chat.id); }
+      } catch (ex) { toast(ex.message || "Не получилось открыть «Избранное»", "error"); }
+    });
+
+    /* ---------- 4. Голосовые сообщения ---------- */
+    const voiceBtn = $("#composer-voice");
+    const voiceRec = $("#voice-rec");
+    const voiceText = $("#voice-rec-text");
+    let rec = null;   // { recorder, stream, chunks, startedAt, timer, cancelled, mime }
+
+    if (!window.MediaRecorder) {
+      voiceBtn?.classList.add("hidden");   // совсем старый браузер — записывать нечем
+    }
+
+    // 6.60: доступ к микрофону. Раньше на любую ошибку было одно «проверь разрешение в браузере» —
+    // теперь подсказка по причине: запрещено, нет микрофона, занят, нужен https или приложение Android.
+    function androidApp() {
+      try { return ctx.getAndroidApp ? ctx.getAndroidApp() : (window.SyndicateAndroid || null); } catch (_) { return null; }
+    }
+
+    function micErrorText(err) {
+      const app = androidApp();
+      const name = (err && err.name) || "";
+      if (name === "NotFoundError" || name === "DevicesNotFoundError" || name === "OverconstrainedError") {
+        return "Микрофон не найден — проверь, что он не отключён в системе";
+      }
+      if (name === "NotReadableError" || name === "TrackStartError") {
+        return "Микрофон занят другим приложением — закрой его и попробуй ещё раз";
+      }
+      if (app) {
+        let st = "";
+        try { st = app.microphoneState ? app.microphoneState() : ""; } catch (_) {}
+        if (st === "denied") {
+          return "Микрофон выключен в настройках приложения: Настройки → Приложения → Синдикат → Разрешения → Микрофон";
+        }
+        return "Микрофон не разрешён — нажми 🎤 ещё раз и выбери «Разрешить» в системном запросе";
+      }
+      return "Браузер не пустил к микрофону. Нажми на значок слева от адреса сайта → Разрешения → Микрофон → Разрешить, и попробуй ещё раз";
+    }
+
+    function voiceExt(mime) {
+      if (/ogg/.test(mime)) return ".ogg";
+      if (/mp4|aac/.test(mime)) return ".m4a";
+      return ".webm";
+    }
+
+    function stopVoice(cancel) {
+      if (!rec) return;
+      const cur = rec;
+      rec = null;
+      cur.cancelled = !!cancel;
+      clearInterval(cur.timer);
+      try { cur.recorder.stop(); } catch (_) {}
+      try { cur.stream.getTracks().forEach((t) => t.stop()); } catch (_) {}
+      voiceBtn?.classList.remove("recording");
+      voiceRec?.classList.add("hidden");
+    }
+
+    async function sendVoice(cur) {
+      if (cur.cancelled) return;
+      const blob = new Blob(cur.chunks, { type: cur.mime });
+      if (!blob.size) { toast("Запись пустая — попробуй ещё раз"); return; }
+      const chatId = state.activeId;
+      if (!chatId) return;
+      const params = new URLSearchParams({
+        name: "Голосовое сообщение" + voiceExt(cur.mime),
+        voice: "1",
+        client_id: "v" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8),
+      });
+      if (state.replyTo) params.set("reply_to", String(state.replyTo.id));
+      try {
+        const sent = await media.uploadChatFile(chatId, blob, params);
+        if (sent && sent.id && state.activeId === chatId) {
+          if (appendMessage(sent)) {
+            const chat = state.chats.find((c) => c.id === chatId);
+            if (chat) chat.last_message = sent;
+            renderChatList();
+          }
+        }
+      } catch (err) { toast(err.message || "Голосовое не отправилось", "error"); }
+    }
+
+    async function startVoice() {
+      if (!state.activeId) return;
+      if (window.isSecureContext === false) {
+        toast("Микрофон работает только по защищённому адресу https://", "error");
+        return;
+      }
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        toast("Браузер не даёт доступ к микрофону — открой сайт в Chrome, Safari или в приложении", "error");
+        return;
+      }
+      let stream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      } catch (err) {
+        try { console.warn("Микрофон:", (err && (err.name || err.message)) || err); } catch (_) {}
+        toast(micErrorText(err), "error");
+        return;
+      }
+      const prefer = ["audio/webm;codecs=opus", "audio/webm", "audio/ogg;codecs=opus", "audio/mp4"];
+      let mime = "";
+      try {
+        if (window.MediaRecorder.isTypeSupported) {
+          mime = prefer.find((t) => window.MediaRecorder.isTypeSupported(t)) || "";
+        }
+      } catch (_) {}
+      let recorder = null;
+      try {
+        recorder = mime ? new window.MediaRecorder(stream, { mimeType: mime }) : new window.MediaRecorder(stream);
+      } catch (_) { recorder = null; }
+      if (!recorder) {   // 6.60: выбранный формат не завёлся — пробуем без него
+        try { recorder = new window.MediaRecorder(stream); mime = ""; } catch (_) { recorder = null; }
+      }
+      if (!recorder) {
+        try { stream.getTracks().forEach((t) => t.stop()); } catch (_) {}
+        toast("Запись голоса не поддерживается этим браузером", "error");
+        return;
+      }
+      const cur = {
+        recorder, stream, chunks: [], startedAt: Date.now(), cancelled: false, timer: null,
+        mime: recorder.mimeType || mime || "audio/webm",
+      };
+      rec = cur;
+      recorder.ondataavailable = (e) => { if (e.data && e.data.size) cur.chunks.push(e.data); };
+      recorder.onstop = () => { sendVoice(cur); };
+      recorder.start();
+      voiceBtn?.classList.add("recording");
+      voiceRec?.classList.remove("hidden");
+      const tick = () => {
+        const s = Math.floor((Date.now() - cur.startedAt) / 1000);
+        const mm = Math.floor(s / 60), ss = String(s % 60).padStart(2, "0");
+        if (voiceText) voiceText.textContent = `Запись… ${mm}:${ss} — нажми 🎤, чтобы отправить`;
+      };
+      tick();
+      cur.timer = setInterval(tick, 500);
+    }
+
+    voiceBtn?.addEventListener("click", () => {
+      if (rec) { stopVoice(false); return; }
+      startVoice();
+    });
+    $("#voice-cancel")?.addEventListener("click", () => stopVoice(true));
+
+    /* ---------- 6. Смена своего пароля — из настроек, без администратора ---------- */
+    const pwModal = $("#password-modal");
+    function openPassword() {
+      if (!pwModal) return;
+      ["#password-current", "#password-new", "#password-repeat"].forEach((sel) => {
+        const input = $(sel);
+        if (input) input.value = "";
+      });
+      const err = $("#password-error");
+      if (err) err.textContent = "";
+      pwModal.classList.remove("hidden");
+      setTimeout(() => $("#password-current")?.focus(), 0);
+    }
+    function closePassword() { pwModal?.classList.add("hidden"); }
+    window.__syndicateClosePassword = closePassword;
+    $("#settings-password")?.addEventListener("click", openPassword);
+    $("#password-cancel")?.addEventListener("click", closePassword);
+    pwModal?.addEventListener("click", (e) => { if (e.target === pwModal) closePassword(); });
+    $("#password-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const err = $("#password-error");
+      if (err) err.textContent = "";
+      const cur = $("#password-current")?.value || "";
+      const nw = $("#password-new")?.value || "";
+      const rep = $("#password-repeat")?.value || "";
+      if (!cur) { if (err) err.textContent = "Введи текущий пароль"; return; }
+      if (nw.length < 6) { if (err) err.textContent = "Новый пароль — от 6 символов"; return; }
+      if (nw !== rep) { if (err) err.textContent = "Новые пароли не совпали — проверь раскладку"; return; }
+      if (nw === cur) { if (err) err.textContent = "Новый пароль совпадает с текущим — придумай другой"; return; }
+      const btn = $("#password-save");
+      if (btn) btn.disabled = true;
+      try {
+        await api("/api/me/password", { method: "POST", body: { current_password: cur, new_password: nw } });
+        closePassword();
+        toast("Пароль сменён — в следующий раз входи с новым");
+      } catch (ex) {
+        if (err) err.textContent = ex.message || "Пароль не сменился — попробуй ещё раз";
+      } finally { if (btn) btn.disabled = false; }
+    });
+
+    /* ---------- 5. Горячие клавиши: Ctrl+K — поиск, ↑ в пустом поле — правка последнего ---------- */
+    document.addEventListener("keydown", (e) => {
+      const mod = e.ctrlKey || e.metaKey;
+      if (mod && !e.altKey && (e.key === "k" || e.key === "K" || e.key === "л" || e.key === "Л")) {
+        e.preventDefault();
+        $("#btn-search-people")?.click();
+        setTimeout(() => $("#search")?.focus(), 0);
+        return;
+      }
+      if (e.key === "ArrowUp" && !mod && !e.altKey) {
+        const input = $("#composer-input");
+        if (!input || document.activeElement !== input || (input.value || "") !== "") return;
+        const own = (state.currentMessages || []).filter((m) => m.user_id === state.me.id && m.text);
+        const last = own[own.length - 1];
+        if (!last) return;
+        e.preventDefault();
+        editMessage(last);
+      }
+    });
+    /* ---------- 7. 6.59: меню в шапке — один значок «⋯» вместо ряда кнопок ---------- */
+    const sideToggle = $("#btn-side-menu");
+    const sideMenu = $("#side-menu");
+    const sideMenuOpen = () => !!sideMenu && !sideMenu.classList.contains("hidden");
+
+    function setSideMenu(open, focusToggle) {
+      if (!sideMenu) return;
+      sideMenu.classList.toggle("hidden", !open);
+      sideToggle?.setAttribute("aria-expanded", open ? "true" : "false");
+      if (open) {
+        const first = sideMenu.querySelector("button:not(.hidden)");
+        first?.focus();
+      } else if (focusToggle) {
+        sideToggle?.focus();
+      }
+    }
+
+    sideToggle?.addEventListener("click", () => setSideMenu(!sideMenuOpen(), true));
+    // пункт выбран — меню закрываем; фокус остаётся тому окну, которое он открыл
+    sideMenu?.addEventListener("click", (e) => {
+      const item = e.target && e.target.closest ? e.target.closest("button") : null;
+      if (item && !item.classList.contains("hidden")) setSideMenu(false, false);
+    });
+    document.addEventListener("pointerdown", (e) => {
+      if (!sideMenuOpen()) return;
+      if (sideMenu.contains(e.target) || sideToggle?.contains(e.target)) return;
+      setSideMenu(false, false);
+    });
+    ctx.backHandlers.push({ at: 4, run: () => { if (sideMenuOpen()) { setSideMenu(false, true); return true; } return false; } });
+
+  }
+
+  (window.SynModules = window.SynModules || []).push({ name: "friendly", install });
+})();

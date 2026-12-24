@@ -79,7 +79,8 @@ def main() -> int:
     res.append(("кеш фото не стирается при обновлении оболочки", "k !== MEDIA_CACHE" in sw))
     idx = open(os.path.join(ROOT, "static", "index.html"), encoding="utf-8").read()
     appv = open(os.path.join(ROOT, "static", "app.js"), encoding="utf-8").read()
-    ver = "6.42"
+    import re as _re
+    ver = _re.search(r"app\.js\?v=([0-9.]+)", idx).group(1)  # версия из index.html — проверки не устаревают
     res.append(("номер версии один на index.html, sw.js и app.js",
                 f"style.css?v={ver}" in idx and f"app.js?v={ver}" in idx
                 and f"style.css?v={ver}" in sw and f'APP_VERSION = "{ver}"' in appv))

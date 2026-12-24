@@ -185,7 +185,7 @@ def main() -> int:
             before_official[ch["id"]] = conn.execute("SELECT COUNT(*) AS c FROM messages WHERE chat_id = ?",
                                                       (ch["id"],)).fetchone()["c"]
 
-    def fake_fetch(url, timeout=12.0):
+    def fake_fetch(url, timeout=12.0, max_bytes=None):
         if url == "https://t.me/s/sportsru":
             return WIDGET.encode("utf-8")
         if url == "https://cdn.example.com/p1.jpg":

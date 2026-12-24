@@ -12,7 +12,7 @@
 <meta name="apple-mobile-web-app-title" content="Синдикат">
 <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
 <link rel="icon" href="/static/icons/icon-32.png">
-<link rel="stylesheet" href="/static/style.css?v=6.42">
+<link rel="stylesheet" href="/static/style.css?v=6.60">
 <script>
 /* 6.40: тема оформления применяется до первой отрисовки — без мигания «чужой» палитрой */
 (function () {
@@ -39,9 +39,17 @@
     </div>
 
     <form id="auth-form" autocomplete="on">
-      <input id="auth-username" name="username" placeholder="Логин" autocomplete="username" required>
+      <input id="auth-username" name="username" placeholder="Логин" autocomplete="username" minlength="3" maxlength="32" required>
       <input id="auth-display" name="display_name" placeholder="Как тебя показывать" class="hidden">
-      <input id="auth-password" name="password" type="password" placeholder="Пароль" autocomplete="current-password" required>
+      <input id="auth-password" name="password" type="password" placeholder="Пароль" autocomplete="current-password" minlength="6" maxlength="128" required>
+      <!-- 6.54: подсказка видна только при регистрации (switchAuthTab) -->
+      <div id="auth-hint" class="auth-hint hidden" role="note">
+        <p><b>Логин:</b> 3–32 символа, только латиница (a–z), цифры и «_».</p>
+        <p><b>Пароль:</b> 6–128 символов, латиница, цифры и знаки.</p>
+        <p>Вводите в английской раскладке клавиатуры.</p>
+      </div>
+      <!-- 6.58: подсказка «забыл пароль» — только на вкладке входа (switchAuthTab) -->
+      <div id="auth-forgot" class="auth-forgot" role="note">Забыли пароль? Напишите администратору — он сбросит его за минуту.</div>
       <button type="submit" id="auth-submit" class="primary">Войти</button>
       <div id="auth-error" class="error"></div>
     </form>
@@ -59,32 +67,81 @@
         </div>
       </div>
       <div class="side-actions">
-        <button id="btn-channels" title="Тематические каналы" aria-label="Тематические каналы">📢</button>
-        <button id="btn-search-people" type="button" title="Найти человека" aria-label="Найти человека"
-                aria-expanded="false" aria-controls="people-search-panel">
+        <!-- 6.59: все значки шапки — в одном меню «⋯» (раньше кнопки налезали друг на друга) -->
+        <button id="btn-side-menu" type="button" title="Меню" aria-label="Меню приложения"
+                aria-haspopup="menu" aria-expanded="false" aria-controls="side-menu">
           <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-            <circle cx="10.8" cy="10.8" r="6.3"></circle>
-            <path d="m15.5 15.5 5 5"></path>
+            <circle cx="5" cy="12" r="2"></circle>
+            <circle cx="12" cy="12" r="2"></circle>
+            <circle cx="19" cy="12" r="2"></circle>
           </svg>
         </button>
-        <button id="btn-search-all" type="button" title="Поиск по всем чатам" aria-label="Поиск по всем чатам"
-                aria-expanded="false" aria-controls="search-all-panel">🔎</button>
-        <button id="btn-settings" type="button" title="Настройки отображения" aria-label="Настройки отображения"
-                aria-expanded="false" aria-controls="settings-panel">⚙</button>
-        <button id="btn-new-group" title="Создать группу" aria-label="Создать группу">
-          <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-            <circle cx="8.5" cy="8" r="3"></circle>
-            <path d="M2.8 19.5c.4-3 2.4-4.8 5.7-4.8s5.3 1.8 5.7 4.8"></path>
-            <circle cx="16.3" cy="10" r="2.4"></circle>
-            <path d="M15.1 15c2.5.1 4 1.6 4.4 4"></path>
-            <path d="M18.3 2.8v5.2M15.7 5.4h5.2"></path>
-          </svg>
-        </button>
-        <button id="btn-admin" type="button" title="Администрирование" aria-label="Администрирование"
-                aria-expanded="false" aria-controls="admin-panel" class="hidden">♛</button>
-        <button id="btn-logout" type="button" title="Выйти" aria-label="Выйти">⌫</button>
+        <div id="side-menu" class="side-menu hidden" role="menu" aria-label="Меню приложения">
+          <button id="btn-channels" title="Тематические каналы" aria-label="Тематические каналы" role="menuitem">
+            <span class="side-menu-ico" aria-hidden="true">📢</span>
+            <span class="side-menu-label">Каналы</span>
+          </button>
+          <button id="btn-saved" type="button" title="Избранное — заметки себе" aria-label="Избранное — заметки себе" role="menuitem">
+            <span class="side-menu-ico" aria-hidden="true">⭐</span>
+            <span class="side-menu-label">Избранное</span>
+          </button>
+          <button id="btn-search-people" type="button" title="Найти человека" aria-label="Найти человека"
+                aria-expanded="false" aria-controls="people-search-panel" role="menuitem">
+            <span class="side-menu-ico" aria-hidden="true"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+              <circle cx="10.8" cy="10.8" r="6.3"></circle>
+              <path d="m15.5 15.5 5 5"></path>
+            </svg></span>
+            <span class="side-menu-label">Найти человека</span>
+          </button>
+          <button id="btn-search-all" type="button" title="Поиск по всем чатам" aria-label="Поиск по всем чатам"
+                aria-expanded="false" aria-controls="search-all-panel" role="menuitem">
+            <span class="side-menu-ico" aria-hidden="true">🔎</span>
+            <span class="side-menu-label">Поиск по чатам</span>
+          </button>
+          <button id="btn-settings" type="button" title="Настройки отображения" aria-label="Настройки отображения"
+                aria-expanded="false" aria-controls="settings-panel" role="menuitem">
+            <span class="side-menu-ico" aria-hidden="true">⚙</span>
+            <span class="side-menu-label">Настройки</span>
+          </button>
+          <button id="btn-new-group" title="Создать группу" aria-label="Создать группу" role="menuitem">
+            <span class="side-menu-ico" aria-hidden="true"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+              <circle cx="8.5" cy="8" r="3"></circle>
+              <path d="M2.8 19.5c.4-3 2.4-4.8 5.7-4.8s5.3 1.8 5.7 4.8"></path>
+              <circle cx="16.3" cy="10" r="2.4"></circle>
+              <path d="M15.1 15c2.5.1 4 1.6 4.4 4"></path>
+              <path d="M18.3 2.8v5.2M15.7 5.4h5.2"></path>
+            </svg></span>
+            <span class="side-menu-label">Создать группу</span>
+          </button>
+          <button id="btn-admin" type="button" title="Администрирование" aria-label="Администрирование"
+                aria-expanded="false" aria-controls="admin-panel" class="hidden" role="menuitem">
+            <span class="side-menu-ico" aria-hidden="true">♛</span>
+            <span class="side-menu-label">Администрирование</span>
+          </button>
+          <div class="side-menu-sep" role="separator"></div>
+          <button id="btn-logout" type="button" title="Выйти" aria-label="Выйти" role="menuitem">
+            <span class="side-menu-ico" aria-hidden="true">⌫</span>
+            <span class="side-menu-label">Выйти</span>
+          </button>
+        </div>
       </div>
     </header>
+
+    <!-- 6.58: «Что нового» — короткая плашка после обновления, один раз на версию -->
+    <div id="whatsnew" class="whatsnew hidden" role="status">
+      <div class="whatsnew-head">
+        <b>Что нового в 6.60</b>
+        <button type="button" id="whatsnew-close" class="whatsnew-close" aria-label="Скрыть">✕</button>
+      </div>
+      <ul class="whatsnew-list">
+        <li>Голосовые: в приложении Android теперь спрашивается доступ к микрофону — запись работает</li>
+        <li>Значки в шапке собраны в одно меню «⋯» — больше не налезают друг на друга</li>
+        <li>Подсказка «Забыли пароль?» и онбординг для новичков</li>
+        <li>Галочки «прочитано», ответ двойным тапом, голосовые, «Избранное»</li>
+        <li>Светлая тема, разделитель «Новые сообщения», Ctrl+K — поиск</li>
+        <li>Смена пароля в настройках — администратор не нужен</li>
+      </ul>
+    </div>
 
     <div id="people-search-panel" class="people-search-panel hidden" aria-label="Поиск человека">
       <div class="search-wrap">
@@ -125,7 +182,14 @@
         <label class="settings-opt theme-opt"><input type="radio" name="theme" value="femme"><span class="theme-dot theme-dot-femme" aria-hidden="true"></span><span class="theme-name">Для девушек</span><span class="theme-sub">слива и роза</span></label>
         <label class="settings-opt theme-opt"><input type="radio" name="theme" value="youth"><span class="theme-dot theme-dot-youth" aria-hidden="true"></span><span class="theme-name">Молодёжная</span><span class="theme-sub">неон и граффити</span></label>
         <label class="settings-opt theme-opt"><input type="radio" name="theme" value="boss"><span class="theme-dot theme-dot-boss" aria-hidden="true"></span><span class="theme-name">Для руководителя</span><span class="theme-sub">графит и платина</span></label>
+        <!-- 6.58: светлая тема «день · бумага и чернила» -->
+        <label class="settings-opt theme-opt"><input type="radio" name="theme" value="light"><span class="theme-dot theme-dot-light" aria-hidden="true"></span><span class="theme-name">Светлая</span><span class="theme-sub">день · бумага и чернила</span></label>
       </fieldset>
+      <!-- 6.58: смена своего пароля — администратор не нужен -->
+      <div class="settings-password">
+        <div class="settings-password-hint">Пароль можно сменить самому.</div>
+        <button type="button" id="settings-password" class="ghost settings-password-btn">🔑 Сменить пароль</button>
+      </div>
     </div>
 
     <!-- Администрирование (6.37): видно только администратору приложения (users.is_admin). -->
@@ -174,11 +238,37 @@
       <!-- 6.37: ручное обновление тематического канала — тянем ленту вниз от верха -->
       <div id="chan-pull" class="chan-pull" aria-hidden="true"><span id="chan-pull-text">Потяни вниз, чтобы обновить</span></div>
 
-      <div id="messages" class="messages" role="log" aria-live="polite" aria-label="Сообщения"></div>
+      <div class="messages-area">
+        <div id="messages" class="messages" role="log" aria-live="polite" aria-label="Сообщения"></div>
+        <!-- 6.53: кнопка «вниз до конца» — общая для всех чатов и каналов -->
+        <button type="button" id="btn-scroll-bottom" class="scroll-bottom hidden" title="Вниз до конца" aria-label="Прокрутить вниз до конца">
+          <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 5v14M5 12l7 7 7-7"></path></svg>
+        </button>
+      </div>
       <div id="typing" class="typing-line" aria-live="polite"></div>
+
+      <!-- 6.44: выбор нескольких сообщений — переслать или удалить пачкой -->
+      <div id="select-bar" class="select-bar hidden" role="region" aria-label="Выбранные сообщения">
+        <span id="select-count" class="select-count">Выбрано: 0</span>
+        <button type="button" id="select-forward" class="select-act" disabled>↪ Переслать</button>
+        <button type="button" id="select-delete" class="select-act select-danger" disabled>🗑 Удалить</button>
+        <button type="button" id="select-cancel" class="select-act">✕ Отмена</button>
+      </div>
 
       <div class="composer">
         <div id="composer-preview" class="composer-preview hidden"></div>
+        <!-- 6.58: запись голосового — индикатор и отмена -->
+        <div id="voice-rec" class="voice-rec hidden">
+          <span class="voice-dot" aria-hidden="true"></span>
+          <span id="voice-rec-text">Запись…</span>
+          <button type="button" id="voice-cancel" class="ghost">Отменить</button>
+        </div>
+        <div id="emoji-panel" class="emoji-panel hidden" aria-label="Эмодзи">
+          <button type="button" data-emoji="😀">😀</button><button type="button" data-emoji="😁">😁</button><button type="button" data-emoji="😂">😂</button><button type="button" data-emoji="🤣">🤣</button><button type="button" data-emoji="😊">😊</button><button type="button" data-emoji="😍">😍</button><button type="button" data-emoji="😘">😘</button><button type="button" data-emoji="😎">😎</button>
+          <button type="button" data-emoji="🤔">🤔</button><button type="button" data-emoji="😴">😴</button><button type="button" data-emoji="😢">😢</button><button type="button" data-emoji="😭">😭</button><button type="button" data-emoji="😡">😡</button><button type="button" data-emoji="🤯">🤯</button><button type="button" data-emoji="😱">😱</button><button type="button" data-emoji="🤝">🤝</button>
+          <button type="button" data-emoji="👏">👏</button><button type="button" data-emoji="🙏">🙏</button><button type="button" data-emoji="💪">💪</button><button type="button" data-emoji="👍">👍</button><button type="button" data-emoji="❤️">❤️</button><button type="button" data-emoji="🔥">🔥</button><button type="button" data-emoji="🎉">🎉</button><button type="button" data-emoji="✅">✅</button>
+          <button type="button" data-emoji="❌">❌</button><button type="button" data-emoji="👀">👀</button><button type="button" data-emoji="💯">💯</button><button type="button" data-emoji="🥳">🥳</button><button type="button" data-emoji="😅">😅</button><button type="button" data-emoji="🤗">🤗</button><button type="button" data-emoji="🙃">🙃</button><button type="button" data-emoji="😉">😉</button>
+        </div>
         <div id="attach-menu" class="attach-menu hidden">
           <button type="button" id="attach-photo" class="attach-item">🖼 Фото</button>
           <button type="button" id="attach-file" class="attach-item">📄 Файл</button>
@@ -188,6 +278,9 @@
           <input type="file" id="composer-file" accept="image/*" class="hidden">
           <input type="file" id="composer-anyfile" class="hidden">
           <input id="composer-input" placeholder="Написать сообщение…" autocomplete="off" maxlength="4000">
+          <button type="button" id="composer-emoji" class="composer-photo" title="Эмодзи" aria-label="Эмодзи">😊</button>
+          <!-- 6.58: голосовое сообщение — запись в форме (кнопка скрыта, если браузер не умеет) -->
+          <button type="button" id="composer-voice" class="composer-photo" title="Голосовое сообщение" aria-label="Голосовое сообщение">🎤</button>
           <button type="submit" class="send" title="Отправить" aria-label="Отправить">➤</button>
         </form>
       </div>
@@ -212,8 +305,14 @@
 </div>
 
 <div id="lightbox" class="lightbox hidden" role="dialog" aria-modal="true" aria-label="Вложение">
-  <img id="lightbox-img" src="" alt="Фото">
+  <img id="lightbox-img" src="" alt="Фото" draggable="false">
   <video id="lightbox-video" class="hidden" controls playsinline preload="metadata"></video>
+  <!-- 6.45: масштаб фото — кнопки, колесо мыши, щипок двумя пальцами, двойной клик/тап -->
+  <div id="lightbox-zoom" class="lightbox-zoom hidden" role="group" aria-label="Масштаб">
+    <button id="lightbox-zoom-out" class="lightbox-zoom-btn" type="button" title="Уменьшить" aria-label="Уменьшить">−</button>
+    <button id="lightbox-zoom-reset" class="lightbox-zoom-level" type="button" title="Сбросить масштаб" aria-label="Сбросить масштаб">100%</button>
+    <button id="lightbox-zoom-in" class="lightbox-zoom-btn" type="button" title="Увеличить" aria-label="Увеличить">＋</button>
+  </div>
   <div id="lightbox-actions" class="lightbox-actions">
     <button id="lightbox-save" class="lightbox-btn" type="button" title="Сохранить фото" aria-label="Сохранить фото">⬇ Сохранить</button>
     <button id="lightbox-forward" class="lightbox-btn" type="button" title="Переслать" aria-label="Переслать">↪ Переслать</button>
@@ -248,11 +347,17 @@
       <button type="button" data-act="react" data-emoji="👍">👍</button><button type="button" data-act="react" data-emoji="❤️">❤️</button>
       <button type="button" data-act="react" data-emoji="😂">😂</button><button type="button" data-act="react" data-emoji="😮">😮</button>
       <button type="button" data-act="react" data-emoji="🔥">🔥</button><button type="button" data-act="react" data-emoji="🎉">🎉</button>
+      <button type="button" class="reaction-more-btn" data-act="react-more" title="Ещё эмодзи" aria-label="Ещё эмодзи">＋</button>
+    </div>
+    <!-- 6.44: полный пикер реакций — раскрывается кнопкой «＋» -->
+    <div id="reaction-more" class="reaction-more hidden" aria-label="Другие эмодзи">
+      <button type="button" data-act="react" data-emoji="😀">😀</button><button type="button" data-act="react" data-emoji="😁">😁</button><button type="button" data-act="react" data-emoji="🤣">🤣</button><button type="button" data-act="react" data-emoji="😊">😊</button><button type="button" data-act="react" data-emoji="😍">😍</button><button type="button" data-act="react" data-emoji="😘">😘</button><button type="button" data-act="react" data-emoji="😎">😎</button><button type="button" data-act="react" data-emoji="🤔">🤔</button><button type="button" data-act="react" data-emoji="😴">😴</button><button type="button" data-act="react" data-emoji="😢">😢</button><button type="button" data-act="react" data-emoji="😭">😭</button><button type="button" data-act="react" data-emoji="😡">😡</button><button type="button" data-act="react" data-emoji="🤯">🤯</button><button type="button" data-act="react" data-emoji="😱">😱</button><button type="button" data-act="react" data-emoji="🤝">🤝</button><button type="button" data-act="react" data-emoji="👏">👏</button><button type="button" data-act="react" data-emoji="🙏">🙏</button><button type="button" data-act="react" data-emoji="💪">💪</button><button type="button" data-act="react" data-emoji="🫡">🫡</button><button type="button" data-act="react" data-emoji="✅">✅</button><button type="button" data-act="react" data-emoji="❌">❌</button><button type="button" data-act="react" data-emoji="👀">👀</button><button type="button" data-act="react" data-emoji="💯">💯</button><button type="button" data-act="react" data-emoji="🕊">🕊</button>
     </div>
     <button type="button" class="sheet-item hidden" data-act="edit">✎ Редактировать</button>
     <button type="button" class="sheet-item" data-act="pin">⌖ Закрепить</button>
     <button type="button" class="sheet-item" data-act="reply">↩ Ответить</button>
     <button type="button" class="sheet-item" data-act="forward">↪ Переслать</button>
+    <button type="button" class="sheet-item" data-act="select">☑ Выбрать несколько</button>
     <button type="button" class="sheet-item" data-act="save">⬇ Сохранить</button>
     <button type="button" class="sheet-item" data-act="copy">⧉ Копировать текст</button>
     <button type="button" class="sheet-item sheet-danger" data-act="delete">🗑 Удалить</button>
@@ -279,6 +384,7 @@
     <button type="button" class="sheet-item" data-chat-act="leave">🚪 Покинуть группу</button>
     <button type="button" class="sheet-item" data-chat-act="pin">📌 Закрепить чат</button>
     <button type="button" class="sheet-item" data-chat-act="mute">🔕 Отключить звук</button>
+    <button type="button" class="sheet-item" data-chat-act="export">⬇ Экспорт переписки</button>
     <button type="button" class="sheet-item sheet-danger" data-chat-act="delete-all">🗑 Удалить у обоих</button>
     <button type="button" class="sheet-item" data-chat-act="delete-me">👤 Удалить только у себя</button>
     <button type="button" class="sheet-item sheet-cancel" data-chat-act="cancel">Отмена</button>
@@ -286,6 +392,24 @@
 </div>
 
 <!-- «Покинуть чат»: подтверждение. Группа — выйти из участников; личный — убрать у себя. -->
+<!-- 6.58: смена своего пароля (из настроек) -->
+<div id="password-modal" class="sheet hidden" role="dialog" aria-modal="true" aria-labelledby="password-title">
+  <div class="sheet-card password-card">
+    <div id="password-title" class="sheet-title">Сменить пароль</div>
+    <div class="sheet-sub">Сначала текущий пароль, потом новый — от 6 символов.</div>
+    <form id="password-form" class="password-form" novalidate>
+      <input type="password" id="password-current" name="current_password" placeholder="Текущий пароль" autocomplete="current-password" maxlength="128" required>
+      <input type="password" id="password-new" name="new_password" placeholder="Новый пароль" autocomplete="new-password" minlength="6" maxlength="128" required>
+      <input type="password" id="password-repeat" name="repeat_password" placeholder="Новый пароль ещё раз" autocomplete="new-password" minlength="6" maxlength="128" required>
+      <div id="password-error" class="error" role="alert"></div>
+      <div class="password-actions">
+        <button type="button" class="ghost" id="password-cancel">Отмена</button>
+        <button type="submit" class="primary" id="password-save">Сменить</button>
+      </div>
+    </form>
+  </div>
+</div>
+
 <div id="leave-chat" class="sheet hidden" role="dialog" aria-modal="true" aria-labelledby="leave-chat-title">
   <div class="sheet-card">
     <div id="leave-chat-title" class="sheet-title">Покинуть чат?</div>
@@ -323,24 +447,91 @@
 
 <!-- 6.39: управление личным тематическим каналом: название, описание, Telegram-источники -->
 <div id="pchannel-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="pchannel-heading">
-  <div class="modal-card">
+  <div class="modal-card pchannel-card">
     <h2 id="pchannel-heading">Мой канал</h2>
-    <div class="modal-sub">Дублирует посты из выбранных Telegram-каналов. Виден только тебе.</div>
-    <form id="pchannel-form" class="pchannel-form">
-      <input name="title" placeholder="Название канала" maxlength="80" autocomplete="off" required>
-      <input name="about" placeholder="О чём канал" maxlength="300" autocomplete="off">
-      <button type="submit" class="primary">Сохранить</button>
-    </form>
-    <div class="modal-section-title">Telegram-каналы-источники</div>
-    <div id="pchannel-sources" class="pchannel-sources"></div>
-    <form id="pchannel-source-form" class="pchannel-form">
-      <input name="source" placeholder="t.me/канал или @канал" maxlength="200" autocomplete="off" required>
-      <button type="submit" class="primary">Добавить источник</button>
-    </form>
-    <div class="modal-actions">
+    <div class="modal-sub pchannel-sub" id="pchannel-sub">Дублирует посты из выбранных Telegram-каналов</div>
+
+    <!-- 6.52: шапка канала — аватар (его ставит владелец) и название. Структура окна собрана секциями,
+         чтобы на узком экране ничего не разъезжалось: шапка, название, ссылка-приглашение, источники, кнопки. -->
+    <div class="pchannel-head">
+      <button type="button" class="pchannel-avatar" id="pchannel-avatar" title="Сменить аватар канала" aria-label="Сменить аватар канала">
+        <span class="pchannel-avatar-slot" id="pchannel-avatar-slot"></span>
+        <span class="pchannel-avatar-edit" aria-hidden="true">✎</span>
+      </button>
+      <div class="pchannel-head-text">
+        <div class="pchannel-head-title" id="pchannel-head-title"></div>
+        <div class="pchannel-head-sub" id="pchannel-head-sub"></div>
+      </div>
+    </div>
+
+    <div class="pchannel-section" id="pchannel-about-block">
+      <div class="pchannel-label">Название и описание</div>
+      <form id="pchannel-form" class="pchannel-form">
+        <input name="title" placeholder="Название канала" maxlength="80" autocomplete="off" required>
+        <input name="about" placeholder="О чём канал" maxlength="300" autocomplete="off">
+        <button type="submit" class="primary">Сохранить</button>
+      </form>
+    </div>
+
+    <div class="pchannel-section" id="pchannel-invite-block">
+      <div class="pchannel-label">Ссылка-приглашение</div>
+      <div class="pchannel-note">Кто откроет ссылку — подпишется на канал и будет получать его посты. Ссылку можно отозвать в любой момент.</div>
+      <div id="pchannel-invite" class="pchannel-invite"></div>
+    </div>
+
+    <div class="pchannel-section" id="pchannel-sources-block">
+      <div class="pchannel-label">Telegram-каналы-источники</div>
+      <div id="pchannel-sources" class="pchannel-sources"></div>
+      <form id="pchannel-source-form" class="pchannel-form">
+        <input name="source" placeholder="t.me/канал или @канал" maxlength="200" autocomplete="off" required>
+        <button type="submit" class="primary">Добавить источник</button>
+      </form>
+    </div>
+
+    <!-- 6.52: подписчик чужого канала видит то же окно, но только для чтения -->
+    <div class="pchannel-section hidden" id="pchannel-readonly">
+      <div class="pchannel-label">О канале</div>
+      <div class="pchannel-note" id="pchannel-readonly-text"></div>
+    </div>
+
+    <div class="modal-actions pchannel-actions">
       <button type="button" id="pchannel-refresh" class="ghost">⟳ Проверить сейчас</button>
+      <button type="button" id="pchannel-leave" class="ghost pchannel-danger hidden">Отписаться</button>
       <button type="button" id="pchannel-delete" class="ghost pchannel-danger">Удалить канал</button>
       <button type="button" id="pchannel-close" class="ghost">Закрыть</button>
+    </div>
+  </div>
+</div>
+
+<!-- 6.58: онбординг новичка — три карточки после первого входа, один раз -->
+<div id="onboarding" class="onboarding hidden" role="dialog" aria-modal="true" aria-label="Знакомство с Синдикатом">
+  <div class="onboarding-card">
+    <div id="onboarding-step" class="onboarding-step">1 из 3</div>
+
+    <div class="onboarding-slide" data-slide="0">
+      <div class="onboarding-icon">🔍</div>
+      <h2>Найди своих</h2>
+      <p>Люди ищутся по имени или логину — без учёта регистра. Найди друга и напиши ему первым.</p>
+      <button type="button" class="primary onboarding-action" data-onb-action="search">Найти человека</button>
+    </div>
+
+    <div class="onboarding-slide hidden" data-slide="1">
+      <div class="onboarding-icon">📢</div>
+      <h2>Каналы</h2>
+      <p>Официальные каналы Синдиката и свои тематические — посты приходят сами, читать можно без подписки.</p>
+      <button type="button" class="primary onboarding-action" data-onb-action="channels">Открыть каналы</button>
+    </div>
+
+    <div class="onboarding-slide hidden" data-slide="2">
+      <div class="onboarding-icon">🔔</div>
+      <h2>Уведомления</h2>
+      <p>Включи уведомления, чтобы не пропускать сообщения. Потом их можно выключить для любого чата.</p>
+      <button type="button" class="primary onboarding-action" data-onb-action="notify">Включить уведомления</button>
+    </div>
+
+    <div class="onboarding-actions">
+      <button type="button" id="onboarding-skip" class="ghost">Пропустить</button>
+      <button type="button" id="onboarding-next" class="primary">Далее</button>
     </div>
   </div>
 </div>
@@ -356,13 +547,14 @@
   <button id="install-close" class="install-close" type="button" title="Скрыть" aria-label="Скрыть">✕</button>
 </div>
 
-<script src="/static/js/media.js?v=6.42"></script>
-<script src="/static/js/search.js?v=6.42"></script>
-<script src="/static/js/groups.js?v=6.42"></script>
-<script src="/static/js/settings.js?v=6.42"></script>
-<script src="/static/js/badge.js?v=6.42"></script>
-<script src="/static/js/admin.js?v=6.42"></script>
-<script src="/static/js/channels.js?v=6.42"></script>
-<script src="/static/app.js?v=6.42"></script>
+<script src="/static/js/media.js?v=6.60"></script>
+<script src="/static/js/search.js?v=6.60"></script>
+<script src="/static/js/groups.js?v=6.60"></script>
+<script src="/static/js/settings.js?v=6.60"></script>
+<script src="/static/js/badge.js?v=6.60"></script>
+<script src="/static/js/admin.js?v=6.60"></script>
+<script src="/static/js/channels.js?v=6.60"></script>
+<script src="/static/js/friendly.js?v=6.60"></script>
+<script src="/static/app.js?v=6.60"></script>
 </body>
 </html>

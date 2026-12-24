@@ -6,7 +6,7 @@
   const KEY = "syndicate_settings";
   const SIZES = ["normal", "large", "xlarge"];
   // 6.40: темы оформления — одна семья «Синдикат», четыре характера
-  const THEMES = ["brutal", "femme", "youth", "boss"];
+  const THEMES = ["brutal", "femme", "youth", "boss", "light"];  // 6.58: + светлая тема
   const DEFAULTS = { textSize: "normal", compact: false, theme: "brutal" };
 
   function read() {
@@ -32,6 +32,7 @@
 
   function install(ctx) {
     const { $ } = ctx;
+    const focusReturn = ctx.focusReturn || ((el) => el && el.focus());
     let current = read();
     apply(current);  // до первой отрисовки: скрипт подключён перед app.js
 
@@ -70,7 +71,7 @@
       if (!panel) return;
       panel.classList.add("hidden");
       if (openBtn) openBtn.setAttribute("aria-expanded", "false");
-      if (focusBack) openBtn?.focus();
+      if (focusBack) focusReturn(openBtn);
     }
 
     openBtn?.addEventListener("click", () => {

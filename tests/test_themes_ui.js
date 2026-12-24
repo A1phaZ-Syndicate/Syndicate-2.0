@@ -33,8 +33,8 @@ const check = (name, good) => results.push([name, !!good]);
   await wait(120);
   const root = doc.documentElement;
   const radios = [...doc.querySelectorAll('#settings-panel input[name="theme"]')];
-  check('в настройках 4 темы: брутальная, для девушек, молодёжная, для руководителя',
-    radios.length === 4 && ['brutal', 'femme', 'youth', 'boss'].every((v) => radios.some((r) => r.value === v)));
+  check('в настройках 5 тем: брутальная, для девушек, молодёжная, для руководителя, светлая',
+    radios.length === 5 && ['brutal', 'femme', 'youth', 'boss', 'light'].every((v) => radios.some((r) => r.value === v)));
   check('по умолчанию тема «брутальная»', root.getAttribute('data-theme') === 'brutal');
 
   click(doc.querySelector('#btn-settings'));
@@ -57,8 +57,8 @@ const check = (name, good) => results.push([name, !!good]);
   check('переключение на «Молодёжную» применяется сразу', root.getAttribute('data-theme') === 'youth');
 
   const css = fs.readFileSync(path.join(ROOT, 'static/style.css'), 'utf8');
-  check('в CSS есть блоки всех четырёх тем',
-    ['brutal', 'femme', 'youth', 'boss'].every((t) => css.includes(`html[data-theme="${t}"]`)));
+  check('в CSS есть блоки всех пяти тем',
+    ['brutal', 'femme', 'youth', 'boss', 'light'].every((t) => css.includes(`html[data-theme="${t}"]`)));
   check('фоновая графика тем — через --msg-pattern на .messages',
     css.includes('--msg-pattern: url("data:image/svg+xml,') && /\.messages\s*\{[^}]*background-image:\s*var\(--msg-pattern\)/.test(css));
   check('у тем разный стиль иконок (радиус/обводка)',

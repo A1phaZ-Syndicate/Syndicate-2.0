@@ -9,6 +9,7 @@
   function install(ctx) {
     const { state, api, toast, esc } = ctx;
     const $ = ctx.$;
+    const focusReturn = ctx.focusReturn || ((el) => el && el.focus());
     const panel = $("#admin-panel");
     const openBtn = $("#btn-admin");
     const closeBtn = $("#admin-close");
@@ -25,7 +26,7 @@
       if (panel.classList.contains("hidden")) return;
       panel.classList.add("hidden");
       openBtn.setAttribute("aria-expanded", "false");
-      if (focusBack) openBtn.focus();
+      if (focusBack) focusReturn(openBtn);
     }
 
     function refreshButton() {
@@ -186,8 +187,24 @@
       sec.className = "admin-section";
       sec.id = "admin-tg-section";
       const options = channels.map((ch) => `<option value="${esc(ch.key)}">${esc(ch.title)}</option>`).join("");
+      // 6.50: видно, жив ли фоновый сбор постов и когда он последний раз отработал
+      const f = (data && data.feed) || null;
+      let feedNote = "";
+      if (f) {
+        feedNote = f.thread ? "сбор постов: работает" : "сбор постов: поток стоит — перезапустится сам";
+        if (f.finished_at) feedNote += " · последний заход: " + new Date(Number(f.finished_at) * 1000).toLocaleString();
+        else feedNote += " · заходов ещё не было";
+        if (f.source) feedNote += " · сейчас: @" + f.source;
+        if (f.held_sec > 60) feedNote += " · цикл идёт уже " + Math.round(f.held_sec / 60) + " мин";
+        else if (f.held_sec > 0) feedNote += " · цикл идёт";
+        if (f.channels_busy) {
+          const busy = Object.keys(f.channels_busy);
+          if (busy.length) feedNote += " · заняты каналы: " + busy.join(", ");
+        }
+      }
       sec.innerHTML = `
         <div class="admin-section-title">Дублирование из Telegram · ${sources.length}</div>
+        ${feedNote ? `<div class="admin-note" id="admin-tg-feed">${esc(feedNote)}</div>` : ""}
         <form id="admin-tg-form" class="admin-form">
           <input name="source" placeholder="t.me/канал или @канал" autocomplete="off" maxlength="200" required>
           <select name="channel_key" aria-label="Куда дублировать">${options}</select>

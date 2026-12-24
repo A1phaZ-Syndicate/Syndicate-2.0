@@ -118,19 +118,24 @@ const messagesPosts = (calls) => calls.filter((c) => c[1] === 'POST' && /\/messa
       JSON.stringify(rel) === JSON.stringify([
         'static/js/media.js', 'static/js/search.js', 'static/js/groups.js',
         'static/js/settings.js', 'static/js/badge.js', 'static/js/admin.js',
-        'static/js/channels.js', 'static/app.js']));
+        'static/js/channels.js', 'static/js/friendly.js', 'static/app.js']));
     const html = fs.readFileSync(path.join(ROOT, 'static/index.html'), 'utf8');
-    push('скрипты и стиль — с версией 6.39', (html.match(/\?v=6\.39/g) || []).length >= 9 && !html.includes('?v=6.32'));
+    // 6.44: версию берём из index.html — проверки не устаревают с каждым выпуском
+    const curVer = (html.match(/app\.js\?v=([0-9.]+)/) || [])[1] || '';
+    push('скрипты и стиль — с одной версией из index.html',
+      !!curVer && (html.match(new RegExp('\\?v=' + curVer.replace(/\./g, '\\.'), 'g')) || []).length >= 9 && !html.includes('?v=6.32'));
     const sw = fs.readFileSync(path.join(ROOT, 'static/sw.js'), 'utf8');
-    push('service worker: оболочка v36 с модулями',
-      sw.includes('syndicate-shell-v36') && sw.includes('/static/js/search.js?v=6.39') && sw.includes('/static/js/badge.js?v=6.39')
-      && sw.includes('/static/js/admin.js?v=6.39') && sw.includes('/static/js/channels.js?v=6.39'));
-    push('app.js не толще 134 000 байт (6.38 — 131 056, 6.39 — 127 736: каталог каналов переехал в channels.js)', fs.statSync(path.join(ROOT, 'static/app.js')).size < 134000);
+    push('service worker: оболочка с модулями той же версии',
+      !!curVer && /syndicate-shell-v\d+/.test(sw) && sw.includes('/static/js/search.js?v=' + curVer)
+      && sw.includes('/static/js/badge.js?v=' + curVer) && sw.includes('/static/js/admin.js?v=' + curVer)
+      && sw.includes('/static/js/channels.js?v=' + curVer));
+    push('app.js не толще 170 000 байт (6.39 — 127 736, 6.44 — 145 386, 6.58 — 165 000: галочки, голосовые, «Новые сообщения», скелетоны)',
+      fs.statSync(path.join(ROOT, 'static/app.js')).size < 170000);
     const env = makeEnv();
     await wait(150);
     const names = (env.window.SynModules || []).map((m) => m.name);
     push('все шесть модулей зарегистрировались', ['media', 'search', 'groups', 'settings', 'badge', 'channels'].every((n) => names.includes(n)));
-    push('версия клиента 6.39', env.window.__syndicateVersion === '6.39');
+    push('версия клиента совпадает с index.html', !!curVer && env.window.__syndicateVersion === curVer);
   }
 
   // ---------- 1. настройки отображения ----------

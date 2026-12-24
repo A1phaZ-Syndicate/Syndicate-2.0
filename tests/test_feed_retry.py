@@ -51,7 +51,7 @@ def main() -> int:
 
     state = {"cdn_fail": 2, "cdn_calls": 0}
 
-    def fake_fetch(url, timeout=12.0):
+    def fake_fetch(url, timeout=12.0, max_bytes=None):
         if url.startswith("https://t.me/s/"):
             return widget_html(1).encode("utf-8")
         if url.startswith("https://cdn.example.com/"):

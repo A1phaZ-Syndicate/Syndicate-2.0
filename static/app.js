@@ -3,7 +3,7 @@
   "use strict";
 
   const $ = (sel) => document.querySelector(sel);
-  const APP_VERSION = "6.42";
+  const APP_VERSION = "6.60";
   window.__syndicateVersion = APP_VERSION;
 
   // Страница могла прийти из старого кеша (service worker отдаёт её из кеша) и
@@ -19,6 +19,36 @@
       }
     } catch (_) {}
   })();
+
+  // 6.46: страница могла остаться старой — service worker отдал её из кеша, или приложение/вкладка долго
+  // висели в фоне после обновления сервера. Сверяемся с сервером: /healthz отдаёт "web": "<версия>".
+  // Если на сервере новее — одна перезагрузка (повтор в той же сессии не делаем, чтобы не зациклиться).
+  function versionNewer(serverV, currentV) {
+    const a = parseFloat(String(serverV || "").replace(",", "."));
+    const b = parseFloat(String(currentV || "").replace(",", "."));
+    return isFinite(a) && isFinite(b) && a > b;
+  }
+  function checkServerVersion() {
+    if (typeof fetch !== "function") return;
+    fetch("/healthz?t=" + Date.now(), { cache: "no-store" })
+      .then((r) => (r && r.ok ? r.json() : null))
+      .then((d) => {
+        const serverV = d && d.web ? String(d.web) : "";
+        if (!versionNewer(serverV, APP_VERSION)) return;
+        try {
+          if (sessionStorage.getItem("syndicate_shell_v") === serverV) return;
+          sessionStorage.setItem("syndicate_shell_v", serverV);
+        } catch (_) {}
+        location.reload();
+      })
+      .catch(() => {});
+  }
+  window.__syndicateCheckVersion = checkServerVersion;
+  window.__syndicateVersionNewer = versionNewer;
+  checkServerVersion();
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) checkServerVersion(); // вернулись в приложение из фона — проверяем ещё раз
+  });
 
   const state = {
     token: localStorage.getItem("syndicate_token") || null,
@@ -36,6 +66,9 @@
     openSeq: 0,
     currentMessages: [],
     searchTimer: null,
+    selectMode: false,     // 6.44: выбор нескольких сообщений
+    selectedIds: new Set(),
+    newFrom: null,         // 6.58: до какого id всё прочитано — где рисовать «Новые сообщения»
   };
 
   /* ---- что помним на устройстве между запусками ----
@@ -104,6 +137,15 @@
   /* ---------------------------------------------------- вложения: сохранить / переслать */
 
   let toastTimer = null;
+  // 6.58: технические ошибки — по-человечески
+  function friendlyError(text) {
+    const t = String(text || "");
+    if (/канал не ответил|мост не ответил|timed out|timeout/i.test(t)) return "Telegram сейчас не отвечает — попробуем ещё раз через минуту.";
+    if (/постов не видно/i.test(t)) return "В канале пока не видно постов — проверь имя канала или загляни позже.";
+    if (/Failed to fetch|NetworkError|network/i.test(t)) return "Нет связи с сервером — проверь интернет и попробуй ещё раз.";
+    return t;
+  }
+
   function toast(text, kind) {
     const el = $("#toast");
     if (!el) return;
@@ -123,6 +165,7 @@
   function mediaWord(media) {
     if (!media) return "Фото";
     if (media.kind === "video") return "Видео";
+    if (media.kind === "audio") return "Голосовое";   // 6.58
     if (media.kind === "file") return "Файл: " + (media.name || "");
     return "Фото";
   }
@@ -188,7 +231,9 @@
 
   // Канал — это группа, в которой писать могут только администраторы.
   const channelAdmin = (chat) => !!chat && (chat.created_by === state.me.id || chat.my_role === "admin");
-  const canManageGroup = (chat) => !!chat && chat.type === "group" && (!chat.is_channel || channelAdmin(chat));
+  // 6.52: подписчик личного тематического канала тоже видит «⋯» — там карточка канала (только чтение)
+  // и кнопка «Отписаться». Официальные каналы подписчикам по-прежнему не управляются.
+  const canManageGroup = (chat) => !!chat && chat.type === "group" && (!chat.is_channel || channelAdmin(chat) || !!chat.is_personal_channel);
 
   function refreshChannelUi(chat) {
     // 6.42: личный тематический канал — только просмотр постов, даже для владельца и администратора:
@@ -212,7 +257,7 @@
   }
 
   // Версия 6.37: ручное обновление тематического канала — кнопка «⟳» в шапке и «потянуть ленту вниз».
-  // Сервер проверяет Telegram-источники этого канала прямо сейчас, не дожидаясь фоновых 20 минут.
+  // Сервер проверяет Telegram-источники этого канала прямо сейчас, не дожидаясь фоновых 5 минут.
   const channelRefresh = { busy: false };
   const chanPull = { startY: null, dist: 0, armed: false };
   const CHAN_PULL_TRIGGER = 64;   // на сколько пикселей потянуть, чтобы отпустить «в обновление»
@@ -257,7 +302,7 @@
       else toast("Канал проверен — новых постов нет");
       if (posted > 0 && state.activeId === id) await syncActiveChat();
     } catch (ex) {
-      toast((ex && ex.message) || "Не получилось обновить канал", "error");
+      toast(friendlyError(ex && ex.message) || "Не получилось обновить канал", "error");
     } finally {
       channelRefresh.busy = false;
       if (btn) { btn.classList.remove("spin"); btn.disabled = false; }
@@ -281,7 +326,13 @@
     if (chat.type === "group") {
       if (chat.is_channel) {
         if (chat.is_personal_channel) {
-          // 6.39: личный тематический канал — вместо «подписчиков» показываем, сколько у него источников
+          // 6.39: личный тематический канал — вместо «подписчиков» показываем, сколько у него источников.
+          // 6.52: но только владельцу. Подписчик, пришедший по ссылке, видит обычный счётчик подписчиков.
+          const mine = state.me && chat.channel_owner_id === state.me.id;
+          if (!mine) {
+            const subs = chat.members.length;
+            return "канал · " + subs + " " + plural(subs, "подписчик", "подписчика", "подписчиков");
+          }
           const n = Number(chat.channel_sources) || 0;
           return "мой канал · " + n + " " + plural(n, "источник", "источника", "источников");
         }
@@ -291,7 +342,7 @@
       return chat.members.length + " участников";
     }
     const other = otherMember(chat);
-    if (!other) return "";
+    if (!other) return "Заметки себе";   // 6.58: «Избранное» — чат с самим собой
     if (other.online) return "в сети";
     if (other.last_seen) return "был(а) " + listTime(other.last_seen);
     return "был(а) недавно";
@@ -303,6 +354,11 @@
       t.classList.toggle("active", t.dataset.tab === mode);
     });
     $("#auth-display").classList.toggle("hidden", mode !== "register");
+    // 6.54: подсказка о языке и длине логина/пароля — только при регистрации
+    $("#auth-hint")?.classList.toggle("hidden", mode !== "register");
+    // 6.58: «Забыли пароль?» — только на вкладке входа
+    $("#auth-forgot")?.classList.toggle("hidden", mode !== "login");
+    $("#auth-password").setAttribute("autocomplete", mode === "register" ? "new-password" : "current-password");
     $("#auth-submit").textContent = mode === "login" ? "Войти" : "Создать аккаунт";
     $("#auth-error").textContent = "";
   }
@@ -329,6 +385,8 @@
       localStorage.setItem("syndicate_token", data.token);
       state.me = data.user;
       cacheSet(K.me, data.user);
+      // 6.58: только что вошли — онбординг новичка покажется один раз (см. friendly.js)
+      try { sessionStorage.setItem("syndicate_just_authed", String(data.user.id)); } catch (_) {}
       bootWithRetry();
     } catch (ex) {
       err.textContent = ex.message;
@@ -381,14 +439,20 @@
       if (info.already_member) {
         await reloadChats();
         openChat(info.chat_id);
-        toast("Вы уже в группе «" + info.title + "»");
+        toast((info.is_channel ? "Вы уже подписаны на «" : "Вы уже в группе «") + info.title + "»");
         return;
       }
-      if (!window.confirm(`Вступить в группу «${info.title}»? Участников: ${info.members}`)) return;
+      // 6.52: по ссылке можно попасть и в личный тематический канал — тогда это подписка, а не «вступление».
+      const what = info.is_channel
+        ? `Подписаться на канал «${info.title}»? Подписчиков: ${info.members}`
+        : `Вступить в группу «${info.title}»? Участников: ${info.members}`;
+      if (!window.confirm(what)) return;
       const joined = await api(`/api/invites/${encodeURIComponent(code)}`, { method: "POST" });
       await reloadChats();
       if (joined && joined.chat) openChat(joined.chat.id);
-      toast("Вы вступили в группу «" + ((joined && joined.chat && joined.chat.title) || info.title) + "»");
+      const joinedTitle = (joined && joined.chat && joined.chat.title) || info.title;
+      toast(info.is_channel ? "Вы подписались на канал «" + joinedTitle + "»"
+                            : "Вы вступили в группу «" + joinedTitle + "»");
     } catch (ex) {
       clearParam();
       toast(ex.message || "Приглашение недействительно", "error");
@@ -563,6 +627,7 @@
     if (old) old.replaceWith(node);
     else box.appendChild(node);
     box.scrollTop = box.scrollHeight;
+    updateScrollBottomBtn();
   }
 
   function outboxPaintAll(chatId) {
@@ -574,6 +639,7 @@
       box.appendChild(outboxBubble(entry));
     }
     box.scrollTop = box.scrollHeight;
+    updateScrollBottomBtn();
   }
 
   // Отправить (или повторить) одно сообщение из очереди. Повтор идёт с тем же client_id.
@@ -778,7 +844,7 @@
   });
   $("#search")?.addEventListener("input", onSearchInput);
   $("#search")?.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") { e.preventDefault(); closePeopleSearch(); $("#btn-search-people")?.focus(); }
+    if (e.key === "Escape") { e.preventDefault(); closePeopleSearch(); focusReturn($("#btn-search-people")); }
   });
 
   // Закрываем окно поиска по нажатию/тапу на любое место за его пределами.
@@ -806,7 +872,7 @@
       empty.className = "empty-state";
       empty.style.fontSize = "13px";
       empty.innerHTML = query
-        ? "Никого не нашли.<br><span class=\"muted\">Попробуй другое имя или фамилию — поиск идёт по имени и по логину.</span>"
+        ? "Никого не нашли.<br><span class=\"muted\">Попробуй другое имя или фамилию — поиск идёт по имени и по логину. Если ищешь по нику — пиши его без @.</span>"
         : "Пока никто не зарегистрировался";
       box.appendChild(empty);
       return;
@@ -842,6 +908,7 @@
 
   async function openChat(chatId) {
     saveScroll(); // запомнить, где читали предыдущий чат
+    exitSelectMode(); // 6.44: выбор нескольких сообщений не переживает смену чата
     state.activeId = chatId;
     const chat = state.chats.find((c) => c.id === chatId);
     if (!chat) return;
@@ -868,7 +935,10 @@
     state.replyTo = null;
     state.pendingImage = null;
     state.pendingFile = null;
+    // 6.58: запомнить, докуда было прочитано — нарисовать разделитель «Новые сообщения»
+    state.newFrom = chat.unread > 0 ? (Number(chat.last_read_id) || 0) : null;
     $("#attach-menu")?.classList.add("hidden");
+    $("#emoji-panel")?.classList.add("hidden");
     paintComposerPreview();
     const draftInput = $("#composer-input");
     if (draftInput) draftInput.value = draftGet(chatId);
@@ -881,7 +951,7 @@
     if (Array.isArray(cached) && cached.length) {
       renderMessages(cached, saved ? { position: saved } : undefined);
     } else {
-      box.innerHTML = '<div class="empty-state" style="font-size:13px;margin-top:24px">Загружаем...</div>';
+      box.innerHTML = skeletonMessages();   // 6.58: скелетоны вместо «Загружаем…»
     }
     // Держим место, пока доезжает раскладка: догружаются картинки, выезжает
     // панель чата на телефоне, применяется шрифт. Отпускаем, как только
@@ -911,6 +981,14 @@
         : (box.querySelector(".msg") ? scrollPos(box) : saved) || { bottom: true };
       renderMessages(messages, { position: keep });
       pinScroll(chatId, keep);
+    }
+    if (!messages.length) {
+      // 6.58: пустой чат или канал — не белый экран, а подсказка, что делать
+      const isChannel = !!(chat && chat.is_channel);
+      box.innerHTML = '<div class="empty-state" style="font-size:13px;margin-top:24px"><p>' +
+        (isChannel ? "Пока пусто — загляни позже: посты появятся сами."
+                   : "Пока ни одного сообщения. Напиши первым — «Привет» отлично начинает.") +
+        '</p></div>';
     }
     outboxPaintAll(chatId);
     cacheSet(K.msgs(chatId), messages);
@@ -943,10 +1021,12 @@
       if (el) {
         const delta = el.getBoundingClientRect().top - box.getBoundingClientRect().top - (pos.anchorOffset || 0);
         box.scrollTop = Math.max(0, box.scrollTop + delta);
+        updateScrollBottomBtn();
         return;
       }
     }
     box.scrollTop = pos.top || 0;
+    updateScrollBottomBtn();
   }
 
   /* ---- «приколотая» позиция. Пока чат открывается, лента может ещё
@@ -990,7 +1070,7 @@
     $("#messages").addEventListener(ev, () => releaseScrollPin(), { passive: true });
   });
 
-  // 6.37: потянуть ленту канала вниз от верха — обновить его, не дожидаясь фоновых 20 минут.
+  // 6.37: потянуть ленту канала вниз от верха — обновить его, не дожидаясь фоновых 5 минут.
   (function bindChanPull() {
     const box = $("#messages");
     if (!box) return;
@@ -1041,7 +1121,32 @@
   $("#messages").addEventListener("scroll", () => {
     clearTimeout(scrollTimer);
     scrollTimer = setTimeout(saveScroll, 120);
+    updateScrollBottomBtn();
   }, { passive: true });
+
+  /* 6.53: кнопка «вниз до конца» — во всех чатах и каналах (лента одна, #messages).
+     Видна, только если лента прокручена вверх дальше порога; нажатие — плавно вниз до последнего сообщения. */
+  function updateScrollBottomBtn() {
+    const btn = $("#btn-scroll-bottom");
+    const box = $("#messages");
+    if (!btn || !box) return;
+    const away = box.scrollHeight - box.scrollTop - box.clientHeight > 120;
+    btn.classList.toggle("hidden", !(away && !!box.querySelector(".msg")));
+  }
+  function scrollToBottom(smooth) {
+    const box = $("#messages");
+    if (!box) return;
+    releaseScrollPin(false);
+    const reduce = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (smooth && !reduce && typeof box.scrollTo === "function") {
+      box.scrollTo({ top: box.scrollHeight, behavior: "smooth" });
+    } else {
+      box.scrollTop = box.scrollHeight;
+    }
+    updateScrollBottomBtn();
+  }
+  $("#btn-scroll-bottom")?.addEventListener("click", () => scrollToBottom(true));
+  window.addEventListener("resize", updateScrollBottomBtn);
   // Свернули приложение на Android — закрываем сокет сами: WebView в фоне засыпает,
   // соединение тихо умирает, а сервер считает телефон «в сети» и не шлёт FCM-уведомление.
   // Вернулись — сразу переподключаемся и догружаем то, что пришло, пока нас не было.
@@ -1091,16 +1196,35 @@
   window.__syndicatePaused = suspendSocket;
   window.__syndicateResumed = () => { resumeSocket(); refreshNotifyState(); };
 
+  // 6.58: скелетоны на время загрузки ленты — «лента уже почти здесь»
+  function skeletonMessages() {
+    let html = "";
+    for (let i = 0; i < 5; i++) {
+      html += `<div class="skel-row${i % 2 ? " own" : ""}"><div class="skel skel-av"></div>` +
+        `<div class="skel skel-bubble" style="width:${45 + (i * 11) % 35}%"></div></div>`;
+    }
+    return html;
+  }
+
   function renderMessages(messages, options = {}) {
     const box = $("#messages");
     box.innerHTML = "";
     let prev = null;
+    let newShown = false;
     for (const m of messages) {
       if (!prev || dayLabel(prev.created_at) !== dayLabel(m.created_at)) {
         const sep = document.createElement("div");
         sep.className = "day-sep";
         sep.textContent = dayLabel(m.created_at);
         box.appendChild(sep);
+      }
+      // 6.58: «Новые сообщения» — перед первым непрочитанным входящим, если в чате было непрочитанное
+      if (!newShown && state.newFrom != null && m.id > state.newFrom && m.user_id !== state.me.id) {
+        newShown = true;
+        const ns = document.createElement("div");
+        ns.className = "new-sep";
+        ns.textContent = "Новые сообщения";
+        box.appendChild(ns);
       }
       box.appendChild(bubble(m, !!prev && prev.user_id === m.user_id &&
         (m.created_at - prev.created_at) < 300 &&
@@ -1109,6 +1233,7 @@
     }
     if (options.position) applyScrollPos(box, options.position);
     else box.scrollTop = box.scrollHeight;
+    updateScrollBottomBtn();
   }
 
   function mediaSrc(id) {
@@ -1172,12 +1297,121 @@
     return false;
   }
 
+  /* ---- 6.44: превью ссылок — карточка с заголовком/описанием/картинкой (og:-теги) ----
+     Ссылку разбирает сервер (/api/link-preview): браузеру не везде можно ходить по чужим сайтам из-за CORS.
+     Ответ кешируется на устройстве (localStorage), чтобы не спрашивать сервер на каждый показ. */
+
+  // Первая настоящая ссылка сообщения (та же, что становится <a> в тексте) — для неё и рисуем карточку.
+  function firstLinkUrl(text) {
+    const src = String(text || "");
+    const m = new RegExp(LINK_SRC, "i").exec(src);
+    if (!m) return "";
+    const url = trimLink(m[0]);
+    if (!isValidLink(url)) return "";
+    return /^www\./i.test(url) ? "https://" + url : url;
+  }
+
+  const LP_PREFIX = "syndicate_lp_";
+  const lpMem = new Map();
+  const lpQueue = [];
+  let lpBusy = false;
+
+  function lpCacheGet(url) {
+    if (lpMem.has(url)) return lpMem.get(url);
+    try {
+      const raw = localStorage.getItem(LP_PREFIX + url);
+      if (raw) { const v = JSON.parse(raw); lpMem.set(url, v); return v; }
+    } catch (_) {}
+    return undefined;
+  }
+
+  function lpCacheSet(url, pv) {
+    lpMem.set(url, pv);
+    try { localStorage.setItem(LP_PREFIX + url, JSON.stringify(pv)); } catch (_) {}
+  }
+
+  function lpCardHtml(pv) {
+    let host = "";
+    try { host = new URL(pv.url).hostname.replace(/^www\./, ""); } catch (_) {}
+    const site = pv.site ? String(pv.site) : host;
+    const img = /^https?:\/\//i.test(String(pv.image || ""))
+      ? `<img class="lp-img" src="${esc(pv.image)}" alt="" loading="lazy" referrerpolicy="no-referrer">` : "";
+    let body = `<span class="lp-site">${esc(site)}</span>`;
+    if (pv.title) body += `<span class="lp-title">${esc(pv.title)}</span>`;
+    if (pv.description) body += `<span class="lp-desc">${esc(pv.description)}</span>`;
+    // msg-link — чтобы в Android-приложении карточка открывалась в браузере через тот же мост openExternal
+    return `<a class="lp-card msg-link" href="${esc(pv.url)}" target="_blank" rel="noopener noreferrer nofollow">` +
+      img + `<span class="lp-body">${body}</span></a>`;
+  }
+
+  function lpPaint(slot, pv) {
+    if (!slot || !pv || !pv.ok) return;
+    if (!pv.title && !pv.description && !pv.image) return;
+    slot.innerHTML = lpCardHtml(pv);
+  }
+
+  // Ссылки спрашиваем по одной: не заваливаем сервер запросами, когда открыт чат с десятками ссылок.
+  function lpDrain() {
+    if (lpBusy) return;
+    const url = lpQueue.shift();
+    if (!url) return;
+    lpBusy = true;
+    const finish = () => { lpBusy = false; lpDrain(); };
+    api("/api/link-preview?url=" + encodeURIComponent(url), { timeout: 12000 })
+      .then((pv) => {
+        const value = (pv && pv.url) ? pv : { url, ok: false };
+        lpCacheSet(url, value);
+        document.querySelectorAll(".lp-slot").forEach((slot) => {
+          if (slot.dataset.url === url) lpPaint(slot, value);
+        });
+      })
+      .catch(() => { /* нет связи / сервер не ответил — просто без карточки */ })
+      .then(finish, finish);
+  }
+
+  function hydrateLinkPreviews(root) {
+    if (!root || !root.querySelectorAll) return;
+    root.querySelectorAll(".lp-slot[data-url]").forEach((slot) => {
+      const url = slot.dataset.url;
+      if (!url || slot.dataset.lp === "1") return;
+      slot.dataset.lp = "1";
+      const known = lpCacheGet(url);
+      if (known !== undefined) { lpPaint(slot, known); return; }
+      if (lpQueue.indexOf(url) === -1 && lpQueue.length < 30) lpQueue.push(url);
+    });
+    lpDrain();
+  }
+
+  // 6.58: галочки «прочитано». Одна ✓ — отправлено, две ✓✓ — собеседник дочитал до этого сообщения (в личке).
+  function tickHtml(m, chat) {
+    const peer = chat && chat.type === "direct" ? chat.peer_last_read_id : null;
+    const read = peer != null && Number(peer) >= Number(m.id);
+    return `<span class="tick${read ? " read" : ""}" title="${read ? "Прочитано" : "Отправлено"}">${read ? "✓✓" : "✓"}</span>`;
+  }
+  function refreshTicks(chat) {
+    const box = $("#messages");
+    if (!box) return;
+    box.querySelectorAll(".msg.own").forEach((el) => {
+      const tick = el.querySelector(".tick");
+      if (!tick) return;
+      const read = chat.peer_last_read_id != null && Number(chat.peer_last_read_id) >= Number(el.dataset.id);
+      tick.classList.toggle("read", read);
+      tick.textContent = read ? "✓✓" : "✓";
+      tick.title = read ? "Прочитано" : "Отправлено";
+    });
+  }
+
   function bubble(m, cont) {
     const own = m.user_id === state.me.id;
     const wrap = document.createElement("div");
     wrap.className = "msg" + (own ? " own" : "") + (cont ? " cont" : "");
     wrap.dataset.id = m.id;
     wrap.dataset.uid = m.user_id;
+    // 6.44: в режиме выбора у сообщения галочка/подсветка, если оно отмечено
+    if (state.selectMode) {
+      wrap.classList.add("selectable");
+      if (state.selectedIds.has(m.id)) wrap.classList.add("selected");
+    }
 
     const av = document.createElement("div");
     av.className = "avatar";
@@ -1195,18 +1429,45 @@
     if (m.forward_from) {
       html += `<div class="forwarded">Переслано от ${esc(m.forward_from)}</div>`;
     }
+    if (m.tg_source) {
+      // 6.43: пост приехал из Telegram-канала — подпись сверху, из какого именно
+      const tg = String(m.tg_source).replace(/^@+/, "").replace(/[^A-Za-z0-9_]/g, "");
+      if (tg) {
+        html += `<div class="tg-forward">📨 Переслано из Telegram-канала ` +
+          `<a class="tg-forward-link msg-link" href="https://t.me/${esc(tg)}" target="_blank" rel="noopener noreferrer">@${esc(tg)}</a></div>`;
+      }
+    }
     if (m.reply_to) {
       html += `<div class="quote" data-reply="${Number(m.reply_to.id)}">` +
         `<div class="quote-author">${esc(m.reply_to.author_name)}</div>` +
         `<div class="quote-text">${esc(m.reply_to.text || "Фото")}</div></div>`;
     }
-    if (m.media && m.media.kind === "file") {
+    // 6.43: альбом из Telegram — несколько фото/видео в ОДНОМ сообщении (media_list), как в источнике.
+    const mediaList = Array.isArray(m.media_list) && m.media_list.length
+      ? m.media_list : (m.media ? [m.media] : []);
+    const mediaById = {};
+    mediaList.forEach((md) => { if (md && md.id) mediaById[md.id] = md; });
+    if (mediaList.length > 1) {
+      html += `<div class="album album-n${Math.min(mediaList.length, 4)}">` + mediaList.map((md) => {
+        if (md.kind === "video") {
+          return `<div class="album-cell album-video" data-media="${esc(md.id)}">` +
+            `<video src="${esc(mediaSrc(md.id))}" controls playsinline preload="metadata"></video>` +
+            `<button type="button" class="video-expand" title="Открыть во весь экран" aria-label="Открыть видео">⤢</button></div>`;
+        }
+        return `<div class="album-cell album-photo" data-media="${esc(md.id)}">` +
+          `<img src="${esc(mediaSrc(md.id))}" alt="Фото" loading="lazy"` +
+          (md.width ? ` width="${Number(md.width)}" height="${Number(md.height)}"` : "") + `></div>`;
+      }).join("") + `</div>`;
+    } else if (m.media && m.media.kind === "file") {
       html += `<div class="file-card">` +
         `<div class="file-icon">📄</div>` +
         `<div class="file-body"><div class="file-name">${esc(m.media.name || "Файл")}</div>` +
         `<div class="file-size">${fmtSize(m.media.size)}</div></div>` +
         `<button type="button" class="file-btn file-save" title="Сохранить файл">⬇</button>` +
         `<button type="button" class="file-btn file-fwd" title="Переслать">↪</button></div>`;
+    } else if (m.media && m.media.kind === "audio") {
+      // 6.58: голосовое — плеером прямо в ленте
+      html += `<div class="voice"><audio controls preload="metadata" src="${esc(mediaSrc(m.media.id))}"></audio></div>`;
     } else if (m.media && m.media.kind === "video") {
       // 6.38: видео проигрываем прямо в ленте; ⤢ — открыть плеер в лайтбоксе.
       html += `<div class="video"><video src="${esc(mediaSrc(m.media.id))}" controls playsinline preload="metadata"` +
@@ -1217,16 +1478,42 @@
         `></div>`;
     }
     if (m.text) html += `<span class="text">${highlightMentions(m.text)}</span>`;
+    // 6.44: под текстом — место под карточку первой ссылки (заполнит hydrateLinkPreviews)
+    const lpUrl = m.text ? firstLinkUrl(m.text) : "";
+    if (lpUrl) html += `<div class="lp-slot" data-url="${esc(lpUrl)}"></div>`;
     if (m.reactions && m.reactions.length) {
       html += `<div class="reaction-list">` + m.reactions.map((r) =>
         `<button type="button" class="reaction-pill${(r.users || []).includes(state.me.id) ? " mine" : ""}" data-emoji="${esc(r.emoji)}" title="${Number(r.count)} реакций">${esc(r.emoji)} ${Number(r.count)}</button>`).join("") + `</div>`;
     }
-    html += `<span class="meta">${fmtTime(m.created_at)}${m.edited_at ? '<span class="edited-mark">изм.</span>' : ""}${own ? " ✓" : ""}` +
+    html += `<span class="meta">${fmtTime(m.created_at)}${m.edited_at ? '<span class="edited-mark">изм.</span>' : ""}${own ? tickHtml(m, chat) : ""}` +
       `<button type="button" class="reply-btn" title="Ответить">↩</button></span>`;
     b.innerHTML = html;
 
     const quote = b.querySelector(".quote");
     if (quote) quote.addEventListener("click", () => jumpToMessage(Number(quote.dataset.reply)));
+    // 6.43: вложения альбома: тап по фото — лайтбокс, «⤢» у видео — плеер во весь экран
+    b.querySelectorAll(".album .album-cell").forEach((cell) => {
+      const md = mediaById[cell.dataset.media];
+      if (!md) return;
+      if (md.kind === "video") {
+        const vid = cell.querySelector("video");
+        const expand = cell.querySelector(".video-expand");
+        if (expand) expand.addEventListener("click", (e) => {
+          e.stopPropagation();
+          if (vid) { try { vid.pause(); } catch (_) {} }
+          openLightbox(mediaSrc(md.id), md, m);
+        });
+      } else {
+        const img = cell.querySelector("img");
+        if (!img) return;
+        img.addEventListener("click", () => openLightbox(mediaSrc(md.id), md, m));
+        img.addEventListener("error", () => {
+          if (img.dataset.retried) return;
+          img.dataset.retried = "1";
+          img.src = mediaSrc(md.id) + "&retry=" + Date.now();
+        });
+      }
+    });
     const photo = b.querySelector(".photo img");
     if (photo) {
       photo.addEventListener("click", () => openLightbox(photo.src, m.media, m));
@@ -1264,6 +1551,7 @@
     wrap.appendChild(av);
     wrap.appendChild(b);
     bindLongPress(wrap, m);
+    hydrateLinkPreviews(wrap); // 6.44: карточка ссылки (если ссылка уже в кеше — сразу)
     return wrap;
   }
 
@@ -1288,6 +1576,7 @@
       if (m.user_id === state.me.id) releaseScrollPin(false);
       if (near || m.user_id === state.me.id) box.scrollTop = box.scrollHeight;
     }
+    updateScrollBottomBtn();
     return true;
   }
 
@@ -1319,6 +1608,8 @@
     actionMessage = m;
     const sheet = $("#msg-actions");
     if (!sheet) return;
+    // 6.44: полный пикер реакций каждый раз начинается свёрнутым
+    $("#reaction-more")?.classList.add("hidden");
     const hasMedia = !!m.media;
     const saveBtn = sheet.querySelector('[data-act="save"]');
     saveBtn.classList.toggle("hidden", !hasMedia);
@@ -1345,6 +1636,11 @@
     if (!btn || !actionMessage) return;
     const m = actionMessage;
     const act = btn.dataset.act;
+    // 6.44: «＋» только раскрывает/сворачивает сетку эмодзи — меню остаётся открытым
+    if (act === "react-more") {
+      $("#reaction-more")?.classList.toggle("hidden");
+      return;
+    }
     closeMessageActions();
     if (act === "reply") startReply(m);
     else if (act === "forward") openForward(m);
@@ -1353,23 +1649,34 @@
     else if (act === "edit") editMessage(m);
     else if (act === "pin") togglePin(m);
     else if (act === "react") toggleReaction(m, btn.dataset.emoji);
+    else if (act === "select") enterSelectMode(m); // 6.44: выбрать несколько сообщений
     else if (act === "delete") openDeleteMessage(m);
   });
 
   function bindLongPress(el, m) {
     let timer = null;
+    let lastTapAt = 0;
     const cancel = () => { clearTimeout(timer); timer = null; };
     const skip = (target) => target && target.closest &&
-      target.closest(".quote, .photo img, .video, .reply-btn, .file-card, .msg-link");
+      target.closest(".quote, .photo img, .video, .reply-btn, .file-card, .msg-link, audio");
     el.addEventListener("touchstart", (e) => {
+      if (state.selectMode) return; // 6.44: в режиме выбора касание = выбрать/снять выбор
       if (skip(e.target)) return;
       cancel();
       timer = setTimeout(() => { timer = null; openMessageActions(m); }, 520);
     }, { passive: true });
-    el.addEventListener("touchend", cancel);
+    el.addEventListener("touchend", (e) => {
+      cancel();
+      // 6.58: двойной тап по сообщению на телефоне — быстрый ответ
+      if (state.selectMode || skip(e.target)) return;
+      const now = Date.now();
+      if (now - lastTapAt < 320) { lastTapAt = 0; startReply(m); return; }
+      lastTapAt = now;
+    });
     el.addEventListener("touchmove", cancel);
     el.addEventListener("touchcancel", cancel);
     el.addEventListener("dblclick", (e) => {
+      if (state.selectMode) return;
       if (skip(e.target)) return;
       openMessageActions(m);
     });
@@ -1483,41 +1790,53 @@
 
   /* ---- удаление сообщения: у себя или у всех (у собеседника) ---- */
 
-  let deleteMessageTarget = null;
+  let deleteMessageTargets = []; // 6.44: одно сообщение или пачка выбранных
 
-  function openDeleteMessage(m) {
+  function openDeleteMessages(list) {
+    list = (list || []).filter(Boolean);
     const sheet = $("#msg-delete");
-    if (!sheet) return;
-    deleteMessageTarget = m;
-    const own = m.user_id === state.me.id;
-    const chat = state.chats.find((c) => c.id === m.chat_id);
+    if (!sheet || !list.length) return;
+    deleteMessageTargets = list;
+    const one = list.length === 1 ? list[0] : null;
+    const own = list.every((m) => m.user_id === state.me.id);
+    const chat = state.chats.find((c) => c.id === list[0].chat_id);
     const direct = !chat || chat.type === "direct";
     const allBtn = sheet.querySelector('[data-del="all"]');
     allBtn.classList.toggle("hidden", !own);
     allBtn.textContent = direct ? "🗑 Удалить у обоих" : "🗑 Удалить у всех";
+    const titleEl = sheet.querySelector(".sheet-title");
+    if (titleEl) titleEl.textContent = one ? "Удалить сообщение?" : `Удалить сообщений: ${list.length}?`;
     const sub = $("#msg-delete-sub");
     if (sub) {
-      sub.textContent = own
-        ? (direct ? "У обоих — сообщение исчезнет и у собеседника. У себя — останется только у него."
-                  : "У всех — сообщение исчезнет у всех участников группы. У себя — увидишь только ты.")
-        : "Чужое сообщение можно убрать только у себя — у остальных оно останется.";
+      if (!one) {
+        sub.textContent = own
+          ? "Выбранные сообщения исчезнут " + (direct ? "у обоих." : "у всех участников группы.") + " «У себя» — останутся только у тебя."
+          : "Чужие сообщения можно убрать только у себя — у остальных они останутся.";
+      } else {
+        sub.textContent = own
+          ? (direct ? "У обоих — сообщение исчезнет и у собеседника. У себя — останется только у него."
+                    : "У всех — сообщение исчезнет у всех участников группы. У себя — увидишь только ты.")
+          : "Чужое сообщение можно убрать только у себя — у остальных оно останется.";
+      }
     }
     sheet.classList.remove("hidden");
   }
 
+  function openDeleteMessage(m) { return openDeleteMessages([m]); }
+
   function closeDeleteMessage() {
     $("#msg-delete")?.classList.add("hidden");
-    deleteMessageTarget = null;
+    deleteMessageTargets = [];
   }
 
   $("#msg-delete")?.addEventListener("click", (e) => {
     if (e.target.id === "msg-delete") { closeDeleteMessage(); return; }
     const btn = e.target.closest("[data-del]");
-    if (!btn || !deleteMessageTarget) return;
-    const m = deleteMessageTarget;
+    if (!btn || !deleteMessageTargets.length) return;
+    const targets = deleteMessageTargets.slice();
     const scope = btn.dataset.del;
     closeDeleteMessage();
-    if (scope === "me" || scope === "all") deleteMessage(m, scope);
+    if (scope === "me" || scope === "all") deleteMessages(targets, scope);
   });
 
   // Разделитель дня без единого сообщения под ним больше не нужен.
@@ -1550,18 +1869,30 @@
     try { localStorage.removeItem(K.msgs(chatId)); } catch (_) {}
   }
 
-  async function deleteMessage(m, scope) {
-    try {
-      await api(`/api/chats/${m.chat_id}/messages/${m.id}?scope=${scope}`, { method: "DELETE" });
-      removeMessageNode(m.id);
-      forgetCachedMessage(m.chat_id, m.id);
-      if (state.replyTo && state.replyTo.id === m.id) { state.replyTo = null; paintComposerPreview(); }
-      toast(scope === "all" ? "Сообщение удалено у всех" : "Сообщение удалено у тебя");
-      await reloadChats();
-    } catch (err) {
-      toast(err.message || "Не удалось удалить сообщение");
+  async function deleteMessages(list, scope) {
+    // 6.44: можно удалить одно сообщение (как раньше) или сразу несколько выбранных
+    let ok = 0, fail = 0, lastErr = "";
+    for (const m of list || []) {
+      try {
+        await api(`/api/chats/${m.chat_id}/messages/${m.id}?scope=${scope}`, { method: "DELETE" });
+        ok++;
+        removeMessageNode(m.id);
+        forgetCachedMessage(m.chat_id, m.id);
+        if (state.replyTo && state.replyTo.id === m.id) { state.replyTo = null; paintComposerPreview(); }
+      } catch (err) { fail++; lastErr = (err && err.message) || ""; }
     }
+    if (list.length === 1) {
+      if (ok) toast(scope === "all" ? "Сообщение удалено у всех" : "Сообщение удалено у тебя");
+      else toast(lastErr || "Не удалось удалить сообщение");
+    } else {
+      if (ok) toast(scope === "all" ? `Удалено у всех: ${ok}` : `Удалено у тебя: ${ok}`);
+      if (fail) toast(`Не удалось удалить: ${fail}`);
+    }
+    exitSelectMode();
+    await reloadChats();
   }
+
+  async function deleteMessage(m, scope) { return deleteMessages([m], scope); }
 
   async function reloadChats() {
     try {
@@ -1606,6 +1937,37 @@
     chatActionTarget = null;
   }
 
+  // 6.44: экспорт переписки файлом (.txt). Файл собирает сервер (/api/chats/{id}/export):
+  // в браузере скачивается ссылкой, в Android-приложении — через мост saveFile (как медиа).
+  function exportChat(chat) {
+    if (!chat) return;
+    const d = new Date();
+    const pad = (x) => String(x).padStart(2, "0");
+    const stamp = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}`;
+    const title = chat.type === "direct" ? (otherMember(chat)?.display_name || "чат") : (chat.title || "чат");
+    const safe = String(title).replace(/[\\/:*?"<>|\s]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 40) || "chat";
+    const name = `chat-${safe}-${stamp}.txt`;
+    const url = `/api/chats/${chat.id}/export?format=txt&token=${encodeURIComponent(state.token || "")}`;
+    const androidApp = window.SyndicateAndroid || null;
+    if (androidApp && typeof androidApp.saveFile === "function") {
+      try {
+        androidApp.saveFile(new URL(url, location.href).href, name);
+        toast("Экспорт переписки сохраняем в «Загрузки»…");
+        return;
+      } catch (_) {}
+    }
+    try {
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = name;
+      a.style.display = "none";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      toast("Экспорт переписки: " + name);
+    } catch (_) { toast("Не удалось выгрузить переписку", "error"); }
+  }
+
   async function setChatSetting(chat, patch) {
     try {
       const fresh = await api(`/api/chats/${chat.id}/settings`, { method: "PUT", body: patch });
@@ -1641,6 +2003,7 @@
     else if (act === "leave") openLeaveChat(chat);
     else if (act === "pin") setChatSetting(chat, { pinned: !chat.pinned });
     else if (act === "mute") setChatSetting(chat, { muted: !chat.muted });
+    else if (act === "export") exportChat(chat); // 6.44
   });
 
   // Вернуться из чата к списку чатов (как кнопка «Назад»). true — чат был открыт и закрыт.
@@ -1648,6 +2011,7 @@
   // удаления/выхода из открытого чата. Кнопка «Покинуть» в шапке чата делает больше — leaveChat.
   function closeChat() {
     if (!state.activeId) return false;
+    state.newFrom = null;
     saveScroll(); // запомнить, где читали, — при следующем открытии вернёмся туда же
     showEmptyPane();
     return true;
@@ -1657,6 +2021,7 @@
   function showEmptyPane() {
     const pane = $("#chat-pane");
     if (!pane) return;
+    exitSelectMode(); // 6.44
     releaseScrollPin(false);
     pane.classList.remove("open");
     pane.classList.add("empty");
@@ -1744,6 +2109,80 @@
   let lightboxMedia = null;
   let lightboxMessage = null;
 
+  // 6.45: масштаб фото в лайтбоксе — колесо мыши, щипок двумя пальцами, двойной клик/тап, перетаскивание.
+  // scale — масштаб, tx/ty — сдвиг в пикселях экрана: transform: translate(tx,ty) scale(s).
+  const LB_MIN_SCALE = 1;
+  const LB_MAX_SCALE = 5;
+  const LB_DBL_SCALE = 2.5;
+  const lbZoom = { scale: 1, tx: 0, ty: 0, pointers: new Map(), pinch: null, drag: null, lastTapAt: 0, lastTapX: 0, lastTapY: 0, touchAt: 0 };
+
+  function lbApplyZoom() {
+    const img = $("#lightbox-img");
+    if (!img) return;
+    const z = lbZoom;
+    if (z.scale <= 1.001) { z.scale = 1; z.tx = 0; z.ty = 0; }
+    img.style.transform = z.scale === 1 ? "" : `translate(${Math.round(z.tx)}px, ${Math.round(z.ty)}px) scale(${z.scale})`;
+    img.classList.toggle("zoomed", z.scale > 1);
+    const level = $("#lightbox-zoom-reset");
+    if (level) level.textContent = Math.round(z.scale * 100) + "%";
+  }
+
+  // Не даём увеличенному фото уехать за края: сдвиг ограничен половиной «лишней» ширины/высоты.
+  function lbClampZoom() {
+    const img = $("#lightbox-img");
+    const box = $("#lightbox");
+    const z = lbZoom;
+    if (!img || !box) return;
+    const w = img.offsetWidth, h = img.offsetHeight;
+    const cs = getComputedStyle(box);
+    const stageW = box.clientWidth - (parseFloat(cs.paddingLeft) || 0) - (parseFloat(cs.paddingRight) || 0);
+    const stageH = box.clientHeight - (parseFloat(cs.paddingTop) || 0) - (parseFloat(cs.paddingBottom) || 0);
+    if (!w || !h || stageW <= 0 || stageH <= 0) return; // раскладка ещё не посчитана (или тестовый JSDOM)
+    const maxX = Math.max(0, (w * z.scale - stageW) / 2);
+    const maxY = Math.max(0, (h * z.scale - stageH) / 2);
+    z.tx = Math.min(maxX, Math.max(-maxX, z.tx));
+    z.ty = Math.min(maxY, Math.max(-maxY, z.ty));
+  }
+
+  // Масштаб «вокруг точки» (clientX/clientY): точка под курсором/пальцами остаётся на месте.
+  // Без координат — вокруг центра картинки.
+  function lbZoomTo(nextScale, clientX, clientY) {
+    const img = $("#lightbox-img");
+    if (!img) return;
+    const z = lbZoom;
+    const s1 = Math.min(LB_MAX_SCALE, Math.max(LB_MIN_SCALE, nextScale));
+    if (Math.abs(s1 - z.scale) < 0.0001) return;
+    const r = img.getBoundingClientRect();
+    const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+    const px = typeof clientX === "number" ? clientX : cx;
+    const py = typeof clientY === "number" ? clientY : cy;
+    const k = 1 - s1 / z.scale;
+    z.tx += (px - cx) * k;
+    z.ty += (py - cy) * k;
+    z.scale = s1;
+    lbClampZoom();
+    lbApplyZoom();
+  }
+
+  function lbToggleZoom(clientX, clientY) {
+    const z = lbZoom;
+    if (z.scale > 1.01) { z.scale = 1; z.tx = 0; z.ty = 0; lbApplyZoom(); return; }
+    lbZoomTo(LB_DBL_SCALE, clientX, clientY);
+  }
+
+  function lbResetZoom() {
+    const z = lbZoom;
+    z.scale = 1; z.tx = 0; z.ty = 0;
+    z.pinch = null; z.drag = null; z.pointers.clear();
+    z.lastTapAt = 0;
+    lbApplyZoom();
+  }
+
+  function setLightboxZoomVisible(on) {
+    const bar = $("#lightbox-zoom");
+    if (bar) bar.classList.toggle("hidden", !on);
+  }
+
   // 6.38: лайтбокс показывает и фото, и видео (#lightbox-video — плеер с управлением).
   function openLightbox(src, media, message) {
     const box = $("#lightbox");
@@ -1753,6 +2192,7 @@
     lightboxMedia = media || null;
     lightboxMessage = message || null;
     const isVideo = !!(media && media.kind === "video");
+    lbResetZoom();
     if (vid && isVideo) {
       img.classList.add("hidden");
       img.removeAttribute("src");
@@ -1771,6 +2211,7 @@
     }
     const actions = $("#lightbox-actions");
     if (actions) actions.classList.toggle("hidden", !media);
+    setLightboxZoomVisible(!isVideo); // 6.45: кнопки масштаба — только у фото
     box.classList.remove("hidden");
   }
 
@@ -1786,6 +2227,8 @@
       vid.removeAttribute("src");
       try { vid.load(); } catch (_) {}
     }
+    lbResetZoom();
+    setLightboxZoomVisible(false);
     lightboxMedia = null;
     lightboxMessage = null;
   }
@@ -1805,6 +2248,140 @@
     closeLightbox();
     if (m) openForward(m);
   });
+
+  // 6.45: жесты и кнопки масштаба фото в лайтбоксе.
+  (function initLightboxZoom() {
+    const box = $("#lightbox");
+    const img = $("#lightbox-img");
+    if (!box || !img) return;
+    const z = lbZoom;
+    const shownImg = () => !box.classList.contains("hidden") && !img.classList.contains("hidden");
+    const pointers = z.pointers;
+    const two = () => {
+      const pts = Array.from(pointers.values());
+      return pts.length >= 2 ? [pts[0], pts[1]] : null;
+    };
+
+    // Щипок двумя пальцами: масштаб по расстоянию между пальцами, сдвиг — по их середине.
+    function pinchStart() {
+      const p = two();
+      if (!p) return;
+      const r = img.getBoundingClientRect();
+      const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+      z.pinch = {
+        dist: Math.hypot(p[0].x - p[1].x, p[0].y - p[1].y) || 1,
+        scale: z.scale,
+        tx: z.tx, ty: z.ty,
+        mx: (p[0].x + p[1].x) / 2, my: (p[0].y + p[1].y) / 2,
+        cx: cx - z.tx, cy: cy - z.ty, // центр картинки на экране без сдвига
+      };
+      z.drag = null;
+    }
+    function pinchMove() {
+      const p = two(), pn = z.pinch;
+      if (!p || !pn) return;
+      const dist = Math.hypot(p[0].x - p[1].x, p[0].y - p[1].y) || 1;
+      const mx = (p[0].x + p[1].x) / 2, my = (p[0].y + p[1].y) / 2;
+      const s = Math.min(LB_MAX_SCALE, Math.max(LB_MIN_SCALE, pn.scale * (dist / pn.dist)));
+      // точка картинки, которая была под серединой пальцев в начале щипка
+      const ux = (pn.mx - pn.cx - pn.tx) / pn.scale;
+      const uy = (pn.my - pn.cy - pn.ty) / pn.scale;
+      z.scale = s;
+      z.tx = mx - pn.cx - s * ux;
+      z.ty = my - pn.cy - s * uy;
+      if (z.scale <= 1.001) { z.scale = 1; z.tx = 0; z.ty = 0; }
+      lbClampZoom();
+      lbApplyZoom();
+    }
+
+    img.addEventListener("pointerdown", (e) => {
+      if (!shownImg()) return;
+      if (e.pointerType === "mouse" && e.button !== 0) return;
+      pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      try { img.setPointerCapture(e.pointerId); } catch (_) {}
+      if (pointers.size === 1) {
+        z.drag = { x: e.clientX, y: e.clientY, tx: z.tx, ty: z.ty, moved: 0 };
+      } else if (pointers.size === 2) {
+        pinchStart();
+      }
+      e.preventDefault();
+    });
+
+    img.addEventListener("pointermove", (e) => {
+      const p = pointers.get(e.pointerId);
+      if (!p || !shownImg()) return;
+      p.x = e.clientX; p.y = e.clientY;
+      if (pointers.size >= 2) { pinchMove(); e.preventDefault(); return; }
+      if (z.drag && z.scale > 1) {
+        const dx = e.clientX - z.drag.x, dy = e.clientY - z.drag.y;
+        z.drag.moved = Math.max(z.drag.moved, Math.abs(dx) + Math.abs(dy));
+        z.tx = z.drag.tx + dx; z.ty = z.drag.ty + dy;
+        lbClampZoom();
+        lbApplyZoom();
+        e.preventDefault();
+      }
+    });
+
+    function pointerEnd(e) {
+      const p = pointers.get(e.pointerId);
+      if (!p) return;
+      pointers.delete(e.pointerId);
+      try { img.releasePointerCapture(e.pointerId); } catch (_) {}
+      if (pointers.size < 2) z.pinch = null;
+      if (pointers.size === 1) {
+        // один палец остался после щипка — продолжаем перетаскивание с него
+        const rest = Array.from(pointers.values())[0];
+        z.drag = { x: rest.x, y: rest.y, tx: z.tx, ty: z.ty, moved: 99 };
+        return;
+      }
+      if (pointers.size > 0) return;
+      const drag = z.drag;
+      z.drag = null;
+      // Двойной тап (касание без сдвига): переключаем 100% ↔ 250% в точку тапа.
+      if (e.type !== "pointerup" || !drag || drag.moved > 12) return;
+      const isTouch = e.pointerType !== "mouse";
+      if (isTouch) z.touchAt = Date.now();
+      const now = Date.now();
+      const near = Math.abs(e.clientX - z.lastTapX) < 32 && Math.abs(e.clientY - z.lastTapY) < 32;
+      if (now - z.lastTapAt < 350 && near) {
+        z.lastTapAt = 0;
+        lbToggleZoom(e.clientX, e.clientY);
+      } else {
+        z.lastTapAt = now; z.lastTapX = e.clientX; z.lastTapY = e.clientY;
+      }
+    }
+    img.addEventListener("pointerup", pointerEnd);
+    img.addEventListener("pointercancel", pointerEnd);
+
+    // Двойной клик мышью (и двойной тап в браузерах, которые сами шлют dblclick).
+    img.addEventListener("dblclick", (e) => {
+      if (!shownImg()) return;
+      if (Date.now() - z.touchAt < 600) return; // уже обработано двойным тапом
+      e.preventDefault();
+      lbToggleZoom(e.clientX, e.clientY);
+    });
+
+    // Колесо мыши: плавный масштаб к курсору.
+    box.addEventListener("wheel", (e) => {
+      if (!shownImg()) return;
+      e.preventDefault();
+      const dy = e.deltaMode === 1 ? e.deltaY * 16 : (e.deltaMode === 2 ? e.deltaY * 400 : e.deltaY);
+      lbZoomTo(z.scale * Math.pow(1.0015, -dy), e.clientX, e.clientY);
+    }, { passive: false });
+
+    // Кнопки масштаба.
+    $("#lightbox-zoom-in")?.addEventListener("click", (e) => { e.stopPropagation(); lbZoomTo(z.scale * 1.5); });
+    $("#lightbox-zoom-out")?.addEventListener("click", (e) => { e.stopPropagation(); lbZoomTo(z.scale / 1.5); });
+    $("#lightbox-zoom-reset")?.addEventListener("click", (e) => { e.stopPropagation(); lbResetZoom(); });
+
+    // Клавиатура: + / − / 0 (сброс).
+    document.addEventListener("keydown", (e) => {
+      if (!shownImg() || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.key === "+" || e.key === "=") { e.preventDefault(); lbZoomTo(z.scale * 1.5); }
+      else if (e.key === "-" || e.key === "_") { e.preventDefault(); lbZoomTo(z.scale / 1.5); }
+      else if (e.key === "0") { e.preventDefault(); lbResetZoom(); }
+    });
+  })();
   function paintComposerPreview() {
     const box = $("#composer-preview");
     if (!box) return;
@@ -1846,7 +2423,33 @@
   // Скрепка открывает выбор: «Фото» (сжимается, как раньше) или «Файл» (любой).
   $("#composer-photo")?.addEventListener("click", () => {
     if (!state.activeId) return;
+    $("#emoji-panel")?.classList.add("hidden");
     $("#attach-menu")?.classList.toggle("hidden");
+  });
+
+  // 6.44: пикер эмодзи над полем ввода — вставляет эмодзи туда, где стоит курсор.
+  function insertIntoComposer(text) {
+    const input = $("#composer-input");
+    if (!input || !text) return;
+    const val = String(input.value || "");
+    const start = typeof input.selectionStart === "number" ? input.selectionStart : val.length;
+    const end = typeof input.selectionEnd === "number" ? input.selectionEnd : start;
+    const next = val.slice(0, start) + text + val.slice(end);
+    input.value = next.slice(0, 4000);
+    const pos = Math.min(start + text.length, input.value.length);
+    try { input.setSelectionRange(pos, pos); } catch (_) {}
+    input.focus();
+    if (state.activeId) draftSet(state.activeId, input.value);
+  }
+  $("#composer-emoji")?.addEventListener("click", () => {
+    if (!state.activeId) return;
+    $("#attach-menu")?.classList.add("hidden");
+    $("#emoji-panel")?.classList.toggle("hidden");
+  });
+  $("#emoji-panel")?.addEventListener("click", (e) => {
+    const btn = e.target && e.target.closest ? e.target.closest("button[data-emoji]") : null;
+    if (!btn) return;
+    insertIntoComposer(btn.dataset.emoji);
   });
   $("#attach-photo")?.addEventListener("click", () => {
     $("#attach-menu")?.classList.add("hidden");
@@ -2061,6 +2664,7 @@
       const last = messages[messages.length - 1];
       if (last) markRead(chatId, last.id);
     }
+    updateScrollBottomBtn();
     cacheSet(K.msgs(chatId), messages);
     renderChatList();
   }
@@ -2157,6 +2761,17 @@
     } else if (data.type === "typing") {
       if (data.chat_id === state.activeId && data.user_id !== state.me.id) {
         showTyping(data.chat_id, data.name);
+      }
+    } else if (data.type === "read") {
+      // 6.58: собеседник дочитал до last_read_id — обновляем галочки «прочитано» в личке
+      const chat = state.chats.find((c) => c.id === data.chat_id);
+      if (chat && data.user_id !== state.me.id && chat.type === "direct") {
+        const prev = Number(chat.peer_last_read_id) || 0;
+        if (Number(data.last_read_id) > prev) {
+          chat.peer_last_read_id = data.last_read_id;
+          cacheSet(K.chats, state.chats);
+          if (state.activeId === chat.id) refreshTicks(chat);
+        }
       }
     } else if (data.type === "presence") {
       for (const chat of state.chats) {
@@ -2272,13 +2887,92 @@
     state.typingTimers.delete(chatId);
   }
 
+  /* ---- 6.44: выбор нескольких сообщений — переслать или удалить пачкой ---- */
+
+  function updateSelectBar() {
+    const bar = $("#select-bar");
+    if (!bar) return;
+    bar.classList.toggle("hidden", !state.selectMode);
+    const label = $("#select-count");
+    if (label) label.textContent = `Выбрано: ${state.selectedIds.size}`;
+    for (const sel of ["#select-forward", "#select-delete"]) {
+      const b = $(sel);
+      if (b) b.disabled = state.selectedIds.size === 0;
+    }
+  }
+
+  function syncSelectClasses() {
+    const box = $("#messages");
+    if (!box) return;
+    box.classList.toggle("selecting", !!state.selectMode);
+    box.querySelectorAll(".msg").forEach((el) => {
+      const id = Number(el.dataset.id);
+      el.classList.toggle("selectable", !!state.selectMode);
+      el.classList.toggle("selected", !!state.selectMode && state.selectedIds.has(id));
+    });
+  }
+
+  function enterSelectMode(m) {
+    state.selectMode = true;
+    state.selectedIds = new Set();
+    if (m && m.id) state.selectedIds.add(m.id);
+    syncSelectClasses();
+    updateSelectBar();
+  }
+
+  function exitSelectMode() {
+    if (!state.selectMode && !state.selectedIds.size) return;
+    state.selectMode = false;
+    state.selectedIds = new Set();
+    syncSelectClasses();
+    updateSelectBar();
+  }
+
+  function toggleSelected(id) {
+    const n = Number(id);
+    if (!n) return;
+    if (state.selectedIds.has(n)) state.selectedIds.delete(n); else state.selectedIds.add(n);
+    const el = document.querySelector(`#messages .msg[data-id="${n}"]`);
+    if (el) el.classList.toggle("selected", state.selectedIds.has(n));
+    updateSelectBar();
+  }
+
+  function selectedMessages() {
+    return (state.currentMessages || []).filter((m) => state.selectedIds.has(m.id));
+  }
+
+  // В режиме выбора клик по сообщению — это отметка (перехватываем раньше остальных обработчиков).
+  $("#messages")?.addEventListener("click", (e) => {
+    if (!state.selectMode) return;
+    const el = e.target && e.target.closest ? e.target.closest(".msg") : null;
+    if (!el) return;
+    e.preventDefault();
+    e.stopPropagation();
+    toggleSelected(el.dataset.id);
+  }, true);
+
+  $("#select-cancel")?.addEventListener("click", () => exitSelectMode());
+  $("#select-forward")?.addEventListener("click", () => {
+    const list = selectedMessages();
+    if (!list.length) return;
+    openForwardMany(list);
+  });
+  $("#select-delete")?.addEventListener("click", () => {
+    const list = selectedMessages();
+    if (!list.length) return;
+    openDeleteMessages(list);
+  });
+
   /* ---- пересылка сообщений: фото, файлы, текст ---- */
 
-  let forwardMessage = null;
+  let forwardQueue = [];
 
-  async function openForward(m) {
-    if (!m) return;
-    forwardMessage = m;
+  function openForward(m) { return openForwardMany(m ? [m] : []); }
+
+  async function openForwardMany(items) {
+    // 6.44: пересылаем одно сообщение (как раньше) или пачку выбранных по очереди
+    forwardQueue = (items || []).filter(Boolean);
+    if (!forwardQueue.length) return;
     $("#forward-error").textContent = "";
     $("#forward-modal").classList.remove("hidden");
     const list = $("#forward-list");
@@ -2290,7 +2984,7 @@
       cacheSet(K.chats, chats);
       renderChatList();
     } catch (_) {}
-    if (!forwardMessage) return;
+    if (!forwardQueue.length) return;
     const sorted = [...chats].sort((a, b) => {
       const ta = a.last_message ? a.last_message.created_at : a.created_at;
       const tb = b.last_message ? b.last_message.created_at : b.created_at;
@@ -2317,21 +3011,32 @@
           <div class="row-sub">${chat.type === "group" ? "группа" : "личный чат"}</div>
         </div>`;
       row.addEventListener("click", async () => {
-        try {
-          const sent = await api(`/api/chats/${chat.id}/forward`, {
-            method: "POST", body: { message_id: forwardMessage.id },
-          });
-          $("#forward-modal").classList.add("hidden");
-          forwardMessage = null;
-          const target = state.chats.find((c) => c.id === chat.id);
-          if (target && sent && sent.id) target.last_message = sent;
-          if (state.activeId === chat.id) appendMessage(sent);
-          renderChatList();
-          cacheSet(K.chats, state.chats);
-          toast("Переслано в «" + title + "»");
-        } catch (ex) {
-          $("#forward-error").textContent = ex.message || "Не удалось переслать";
+        const targets = forwardQueue.slice();
+        if (!targets.length) return;
+        let ok = 0, lastErr = "";
+        for (const fm of targets) {
+          try {
+            const sent = await api(`/api/chats/${chat.id}/forward`, {
+              method: "POST", body: { message_id: fm.id },
+            });
+            ok++;
+            const target = state.chats.find((c) => c.id === chat.id);
+            if (target && sent && sent.id) target.last_message = sent;
+            if (state.activeId === chat.id) appendMessage(sent);
+          } catch (ex) { lastErr = (ex && ex.message) || ""; }
         }
+        if (!ok) {
+          $("#forward-error").textContent = lastErr || "Не удалось переслать";
+          return;
+        }
+        $("#forward-modal").classList.add("hidden");
+        forwardQueue = [];
+        exitSelectMode();
+        renderChatList();
+        cacheSet(K.chats, state.chats);
+        if (targets.length === 1) toast("Переслано в «" + title + "»");
+        else if (ok === targets.length) toast(`Переслано ${ok} в «${title}»`);
+        else toast(`Переслано ${ok} из ${targets.length} в «${title}»`);
       });
       list.appendChild(row);
     }
@@ -2339,12 +3044,12 @@
 
   $("#forward-cancel")?.addEventListener("click", () => {
     $("#forward-modal").classList.add("hidden");
-    forwardMessage = null;
+    forwardQueue = [];
   });
   $("#forward-modal")?.addEventListener("click", (e) => {
     if (e.target.id === "forward-modal") {
       $("#forward-modal").classList.add("hidden");
-      forwardMessage = null;
+      forwardQueue = [];
     }
   });
 
@@ -2672,6 +3377,12 @@
     const shown = (sel) => { const el = $(sel); return !!el && !el.classList.contains("hidden"); };
     const runMod = (at) => backHandlers.slice().sort((a, b) => a.at - b.at)
       .some((h) => h.at === at && h.run());
+    if (shown("#onboarding")) {   // 6.58: онбординг новичка — закрывается первым
+      if (window.__syndicateFinishOnboarding) window.__syndicateFinishOnboarding();
+      else $("#onboarding").classList.add("hidden");
+      return true;
+    }
+    if (runMod(4)) return true;                                        // 6.59: меню в шапке (раньше остальных окон)
     if (runMod(10)) return true;                                       // поиск по всем чатам
     if (shown("#search-modal")) { $("#search-modal").classList.add("hidden"); return true; }
     if (shown("#people-search-panel")) { closePeopleSearch(); return true; }
@@ -2680,13 +3391,20 @@
     if (shown("#lightbox")) { closeLightbox(); return true; }
     if (shown("#msg-actions")) { closeMessageActions(); return true; }
     if (shown("#msg-delete")) { closeDeleteMessage(); return true; }
+    if (shown("#password-modal")) {   // 6.58: смена пароля
+      if (window.__syndicateClosePassword) window.__syndicateClosePassword();
+      else $("#password-modal").classList.add("hidden");
+      return true;
+    }
     if (shown("#leave-chat")) { closeLeaveChat(); return true; }
     if (shown("#chat-actions")) { closeChatActions(); return true; }
     if (shown("#forward-modal")) { $("#forward-modal").classList.add("hidden"); return true; }
     if (shown("#modal")) { $("#modal").classList.add("hidden"); return true; }
     if (shown("#pchannel-modal")) { $("#pchannel-modal").classList.add("hidden"); return true; }
     if (shown("#channels-modal")) { $("#channels-modal").classList.add("hidden"); return true; }
+    if (shown("#emoji-panel")) { $("#emoji-panel").classList.add("hidden"); return true; }
     if (shown("#attach-menu")) { $("#attach-menu").classList.add("hidden"); return true; }
+    if (state.selectMode) { exitSelectMode(); return true; } // 6.44: «Назад» выходит из выбора сообщений
     return includeChat ? closeChat() : false; // «Назад» в конце закрывает чат, Escape — нет
   }
   window.syndicateBack = function () { return closeTopLayer(true); };
@@ -2694,7 +3412,7 @@
   // Верхнее (последнее открытое) окно — чтобы Tab не выпускал из него фокус.
   function topDialog() {
     const order = ["#search-all-panel", "#settings-panel", "#admin-panel", "#search-modal", "#forward-modal",
-                   "#pchannel-modal", "#modal", "#channels-modal", "#msg-actions", "#msg-delete", "#chat-actions", "#leave-chat"];
+                   "#pchannel-modal", "#modal", "#channels-modal", "#msg-actions", "#msg-delete", "#password-modal", "#chat-actions", "#leave-chat"];
     for (const sel of order) {
       const el = $(sel);
       if (el && !el.classList.contains("hidden")) return el;
@@ -2742,16 +3460,24 @@
 
   /* ---- модули 6.28: static/js/*.js подключаются в index.html перед app.js.
      Каждый модуль регистрируется в window.SynModules и получает общий контекст. ---- */
+  // 6.59: вернуть фокус на кнопку; если она сейчас внутри закрытого меню шапки — на сам значок меню
+  function focusReturn(el) {
+    if (!el) return;
+    el.focus();
+    if (document.activeElement !== el) $("#btn-side-menu")?.focus();
+  }
+
   const backHandlers = [];
   const ctx = {
     $, state, api, toast, esc, initials, avatarTag, paintAvatar, otherMember, otherMembers,
     chatSubtitle, msgPreview, fmtTime, dayLabel, listTime, plural,
+    friendlyError, editMessage, startReply, openMessageActions,
     BELL_SVG, BELL_OFF_SVG, paintChatMute,
     openChat, openChatAt, loadMessageContext, jumpToMessage, openForward,
     reloadChats, upsertChat, renderChatList, renderMessages, appendMessage, saveScroll,
     showEmptyPane, closeChat, logout, resizeAvatarFile,
     getAndroidApp: () => window.SyndicateAndroid || null,
-    backHandlers, cacheGet, cacheSet, K,
+    backHandlers, cacheGet, cacheSet, K, focusReturn,
   };
   for (const mod of (window.SynModules || [])) {
     try { mod.install(ctx); } catch (err) { console.error("Модуль " + mod.name + " не запустился:", err); }

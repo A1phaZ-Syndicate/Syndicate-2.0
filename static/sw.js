@@ -2,25 +2,26 @@
    Держит оболочку приложения в кеше и принимает push-уведомления, когда приложение закрыто.
    Данные чатов НЕ кешируем — они всегда с сервера (их кеширует сам клиент в localStorage).
 
-   Быстрая загрузка: файлы с номером версии (/static/app.js?v=6.42) не меняются —
+   Быстрая загрузка: файлы с номером версии (/static/app.js?v=6.60) не меняются —
    отдаём их из кеша сразу, без ожидания сети. Страницу показываем из кеша,
    а свежую версию подтягиваем в фоне (она пригодится при следующем открытии). */
-const CACHE = "syndicate-shell-v39";
+const CACHE = "syndicate-shell-v56";
 // Фото из переписки: держим последние 10 штук, чтобы чат открывался с теми же
 // картинками сразу, без ожидания сети (и работал в метро/лифте).
 const MEDIA_CACHE = "syndicate-media-v1";
 const MEDIA_LIMIT = 10;
 const SHELL = [
   "/",
-  "/static/style.css?v=6.42",
-  "/static/js/media.js?v=6.42",
-  "/static/js/search.js?v=6.42",
-  "/static/js/groups.js?v=6.42",
-  "/static/js/settings.js?v=6.42",
-  "/static/js/badge.js?v=6.42",
-  "/static/js/admin.js?v=6.42",
-  "/static/js/channels.js?v=6.42",
-  "/static/app.js?v=6.42",
+  "/static/style.css?v=6.60",
+  "/static/js/media.js?v=6.60",
+  "/static/js/search.js?v=6.60",
+  "/static/js/groups.js?v=6.60",
+  "/static/js/settings.js?v=6.60",
+  "/static/js/badge.js?v=6.60",
+  "/static/js/admin.js?v=6.60",
+  "/static/js/channels.js?v=6.60",
+  "/static/js/friendly.js?v=6.60",
+  "/static/app.js?v=6.60",
   "/manifest.webmanifest",
   "/static/icons/icon-192.png",
   "/static/icons/icon-512.png",
@@ -40,6 +41,13 @@ self.addEventListener("activate", (event) => {
       .then((keys) => Promise.all(
         keys.filter((k) => k !== CACHE && k !== MEDIA_CACHE).map((k) => caches.delete(k))))
       .then(() => self.clients.claim())
+      // 6.46: новая версия оболочки встала — перезагружаем открытые страницы, чтобы они не остались на старой.
+      // В приложении (WebView) это избавляет от «зума нет, хотя на сервере он уже есть».
+      .then(() => self.clients.matchAll({ type: "window", includeUncontrolled: true }))
+      .then((list) => Promise.all(list.map((c) => {
+        try { return c.navigate(c.url).catch(() => undefined); } catch (_) { return undefined; }
+      })))
+      .catch(() => undefined)
   );
 });
 
@@ -76,6 +84,8 @@ self.addEventListener("fetch", (event) => {
   }
 
   if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/ws")) return;
+  // 6.46: /healthz — живая проверка версии, из кеша её отдавать нельзя
+  if (url.pathname === "/healthz") return;
 
   // Файлы с номером версии не меняются: из кеша — мгновенно, в сеть — только если лёг впервые.
   if (url.pathname.startsWith("/static/") && url.searchParams.has("v")) {

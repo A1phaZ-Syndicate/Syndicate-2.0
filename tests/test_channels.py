@@ -49,7 +49,11 @@ def main() -> int:
                 and not hasattr(srv, "_feed_items") and not hasattr(srv, "_feed_text")))
     with open(os.path.join(ROOT, "server.py"), "r", encoding="utf-8") as _f:
         _src = _f.read().lower()
-    res.append(("в сервере не осталось упоминаний rss", "rss" not in _src))
+    # 6.51: rss вернулся только как резервный мост к Telegram (tg.i-c-a.su/rss/<канал>), когда t.me не отвечает.
+    # Старых RSS-лент как источников каналов по-прежнему нет (проверено выше).
+    res.append(("rss в сервере — только резервный мост tg.i-c-a.su (6.51), лент-источников нет",
+                hasattr(srv, "TG_MIRROR_URL") and hasattr(srv, "_tg_rss_posts")
+                and not hasattr(srv, "CHANNEL_FEEDS")))
 
     def find(keyword):
         return next(ch for ch in channels if keyword in ch["title"])

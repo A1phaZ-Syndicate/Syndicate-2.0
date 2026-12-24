@@ -143,7 +143,7 @@ def main() -> int:
     state = {"last_id": 12, "broken": False}
     real_fetch = srv._fetch_bytes
 
-    def fake_fetch(url, timeout=12.0):
+    def fake_fetch(url, timeout=12.0, max_bytes=None):
         if state["broken"]:
             raise OSError("сеть недоступна")
         if url.startswith("https://t.me/s/"):
