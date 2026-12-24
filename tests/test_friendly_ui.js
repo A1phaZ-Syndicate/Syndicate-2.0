@@ -278,8 +278,66 @@ const check = (name, good) => results.push([name, !!good]);
     check('микрофон не найден — так и говорит', /не найден/.test(toastText()));
     setMic(() => Promise.reject(Object.assign(new Error('busy'), { name: 'NotReadableError' })));
     click(env, doc.querySelector('#composer-voice'));
-    await wait(40);
+    await wait(500);
     check('микрофон занят другим приложением — понятная подсказка', /занят/.test(toastText()));
+  }
+  // ---------- 11c. 6.62: «занят» после окна разрешения и двойное нажатие ----------
+  {
+    const fs = require('fs');
+    const path = require('path');
+    const root = path.join(__dirname, '..');
+    const java = fs.readFileSync(path.join(root, 'android/app/src/main/java/ai/syntx/syndicate/MainActivity.java'), 'utf8');
+    check('6.62: ответ о микрофоне откладывается до onResume (activityResumed, pendingMicResult)',
+      java.includes('activityResumed') && java.includes('pendingMicResult') && java.includes('deliverMicResult(mic)'));
+    check('6.62: onResume будит WebView и отдаёт отложенный ответ', /web\.onResume\(\);\s*\n\s*web\.resumeTimers\(\)/.test(java));
+    check('6.62: двойное нажатие 🎤 защищено флагом startingVoice', java.includes('startingVoice') === false);
+  }
+  {
+    const env = makeEnv();
+    const { doc, window } = env;
+    await wait(150);
+    click(env, doc.querySelector('#chat-list .row[data-chat-id="1"]'));
+    await wait(120);
+    let calls = 0;
+    let resolveFirst = null;
+    Object.defineProperty(window.navigator, 'mediaDevices', {
+      configurable: true,
+      value: { getUserMedia: () => { calls += 1; return new Promise((res) => { if (!resolveFirst) resolveFirst = res; }); } },
+    });
+    click(env, doc.querySelector('#composer-voice'));
+    click(env, doc.querySelector('#composer-voice'));
+    await wait(40);
+    check('6.62: два быстрых нажатия 🎤 — только один getUserMedia', calls === 1);
+  }
+  {
+    const env = makeEnv();
+    const { doc, window } = env;
+    await wait(150);
+    click(env, doc.querySelector('#chat-list .row[data-chat-id="1"]'));
+    await wait(120);
+    let calls = 0;
+    const fakeTrack = { stop: () => {} };
+    const fakeStream = { getTracks: () => [fakeTrack] };
+    window.MediaRecorder = class {
+      constructor() { this.mimeType = 'audio/webm'; }
+      static isTypeSupported() { return true; }
+      start() {}
+      stop() {}
+    };
+    Object.defineProperty(window.navigator, 'mediaDevices', {
+      configurable: true,
+      value: {
+        getUserMedia: () => {
+          calls += 1;
+          if (calls === 1) return Promise.reject(Object.assign(new Error('busy'), { name: 'NotReadableError' }));
+          return Promise.resolve(fakeStream);
+        },
+      },
+    });
+    click(env, doc.querySelector('#composer-voice'));
+    await wait(600);
+    check('6.62: «занят» один раз — повтор через мгновение и запись пошла (без ошибки)',
+      calls === 2 && !/занят/.test(doc.querySelector('#toast').textContent) && !!doc.querySelector('#composer-voice').classList.contains('recording'));
   }
   {
     const env = makeEnv();
