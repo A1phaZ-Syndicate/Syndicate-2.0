@@ -8,7 +8,7 @@
     const { $, state, api, toast, upsertChat, openChat, appendMessage, renderChatList,
             editMessage } = ctx;
     const media = ctx.media || {};
-    const APP_VERSION = window.__syndicateVersion || "6.60";
+    const APP_VERSION = window.__syndicateVersion || "6.61";
     const ONB_PREFIX = "syndicate_onboarded_";
     const WHATS_PREFIX = "syndicate_whatsnew_";
 
@@ -134,14 +134,46 @@
         return "Микрофон занят другим приложением — закрой его и попробуй ещё раз";
       }
       if (app) {
+        // 6.61: старое APK (до 6.60) вообще не умеет спрашивать микрофон — так и говорим.
+        if (typeof app.microphoneState !== "function" || typeof app.requestMicrophone !== "function") {
+          return "Это старое приложение Android — обнови его до новой версии APK, и голосовые заработают";
+        }
         let st = "";
-        try { st = app.microphoneState ? app.microphoneState() : ""; } catch (_) {}
+        try { st = app.microphoneState(); } catch (_) {}
         if (st === "denied") {
           return "Микрофон выключен в настройках приложения: Настройки → Приложения → Синдикат → Разрешения → Микрофон";
+        }
+        if (st === "granted") {
+          return "Микрофон разрешён, но не открылся — нажми 🎤 ещё раз или перезапусти приложение";
         }
         return "Микрофон не разрешён — нажми 🎤 ещё раз и выбери «Разрешить» в системном запросе";
       }
       return "Браузер не пустил к микрофону. Нажми на значок слева от адреса сайта → Разрешения → Микрофон → Разрешить, и попробуй ещё раз";
+    }
+
+    // 6.61: в приложении Android сначала просим микрофон прямо у системы (мост requestMicrophone),
+    // и только потом открываем getUserMedia. Так системный запрос появляется сразу по нажатию 🎤,
+    // даже если WebView не присылает свой onPermissionRequest.
+    function askAndroidMic() {
+      const app = androidApp();
+      if (!app || typeof app.requestMicrophone !== "function") return Promise.resolve("skip");
+      let st = "";
+      try { st = app.microphoneState ? app.microphoneState() : ""; } catch (_) {}
+      if (st === "granted") return Promise.resolve("granted");
+      return new Promise((resolve) => {
+        let done = false;
+        let timer = null;
+        const finish = (state) => {
+          if (done) return;
+          done = true;
+          if (window.__syndicateMicDone === finish) window.__syndicateMicDone = null;
+          if (timer) clearTimeout(timer);
+          resolve(state || "timeout");
+        };
+        timer = setTimeout(() => finish("timeout"), 60000);
+        window.__syndicateMicDone = finish;
+        try { app.requestMicrophone(); } catch (_) { finish("skip"); }
+      });
     }
 
     function voiceExt(mime) {
@@ -194,6 +226,20 @@
       }
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
         toast("Браузер не даёт доступ к микрофону — открой сайт в Chrome, Safari или в приложении", "error");
+        return;
+      }
+      // 6.61: в приложении системный запрос о микрофоне — прямо по нажатию 🎤
+      const micPerm = await askAndroidMic();
+      if (micPerm === "denied") {
+        toast("Микрофон не разрешён — нажми 🎤 ещё раз и выбери «Разрешить» в системном запросе", "error");
+        return;
+      }
+      if (micPerm === "blocked") {
+        toast("Микрофон выключен в настройках приложения: Настройки → Приложения → Синдикат → Разрешения → Микрофон", "error");
+        return;
+      }
+      if (micPerm === "timeout") {
+        toast("Не дождались ответа о доступе к микрофону — нажми 🎤 ещё раз", "error");
         return;
       }
       let stream;

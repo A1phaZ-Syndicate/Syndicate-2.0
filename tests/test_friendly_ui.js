@@ -287,7 +287,10 @@ const check = (name, good) => results.push([name, !!good]);
     await wait(150);
     click(env, doc.querySelector('#chat-list .row[data-chat-id="1"]'));
     await wait(120);
-    window.SyndicateAndroid = { microphoneState: () => 'denied' };
+    window.SyndicateAndroid = {
+      microphoneState: () => 'prompt',
+      requestMicrophone: () => { window.__syndicateMicDone('blocked'); },
+    };
     Object.defineProperty(window.navigator, 'mediaDevices', {
       configurable: true,
       value: { getUserMedia: () => Promise.reject(Object.assign(new Error('denied'), { name: 'NotAllowedError' })) },
@@ -296,6 +299,73 @@ const check = (name, good) => results.push([name, !!good]);
     await wait(40);
     const t = doc.querySelector('#toast').textContent;
     check('в приложении отказ ведёт в настройки разрешений', /Настройки/.test(t) && /Микрофон/.test(t));
+  }
+  // ---------- 11b. 6.61: 🎤 в приложении сам просит микрофон у системы ----------
+  {
+    const env = makeEnv();
+    const { doc, window } = env;
+    await wait(150);
+    click(env, doc.querySelector('#chat-list .row[data-chat-id="1"]'));
+    await wait(120);
+    let asked = 0;
+    let gum = 0;
+    window.SyndicateAndroid = {
+      microphoneState: () => 'prompt',
+      requestMicrophone: () => {
+        asked += 1;
+        // Пользователь нажал «Запретить» в системном окне
+        window.__syndicateMicDone('denied');
+      },
+    };
+    Object.defineProperty(window.navigator, 'mediaDevices', {
+      configurable: true,
+      value: { getUserMedia: () => { gum += 1; return Promise.reject(new Error('should not be called')); } },
+    });
+    click(env, doc.querySelector('#composer-voice'));
+    await wait(60);
+    const t = doc.querySelector('#toast').textContent;
+    check('6.61: кнопка 🎤 в приложении сначала зовёт requestMicrophone (системный запрос), а не getUserMedia',
+      asked === 1 && gum === 0);
+    check('6.61: отказ в системном окне — подсказка нажать 🎤 и выбрать «Разрешить»',
+      /нажми 🎤 ещё раз/.test(t) && /Разрешить/.test(t));
+    check('6.61: ожидание ответа снимается после ответа (window.__syndicateMicDone сброшен)',
+      !window.__syndicateMicDone);
+  }
+  {
+    const env = makeEnv();
+    const { doc, window } = env;
+    await wait(150);
+    click(env, doc.querySelector('#chat-list .row[data-chat-id="1"]'));
+    await wait(120);
+    let called = 0;
+    window.SyndicateAndroid = {
+      microphoneState: () => 'granted',
+      requestMicrophone: () => { called += 1; },
+    };
+    Object.defineProperty(window.navigator, 'mediaDevices', {
+      configurable: true,
+      value: { getUserMedia: () => Promise.reject(Object.assign(new Error('denied'), { name: 'NotAllowedError' })) },
+    });
+    click(env, doc.querySelector('#composer-voice'));
+    await wait(40);
+    const t = doc.querySelector('#toast').textContent;
+    check('6.61: если разрешение уже выдано — requestMicrophone не дёргаем, сразу getUserMedia',
+      called === 0 && /перезапусти приложение/.test(t));
+  }
+  {
+    const env = makeEnv();
+    const { doc, window } = env;
+    await wait(150);
+    click(env, doc.querySelector('#chat-list .row[data-chat-id="1"]'));
+    await wait(120);
+    window.SyndicateAndroid = {};   // старое APK: мост есть, микрофона в нём нет
+    Object.defineProperty(window.navigator, 'mediaDevices', {
+      configurable: true,
+      value: { getUserMedia: () => Promise.reject(Object.assign(new Error('denied'), { name: 'NotAllowedError' })) },
+    });
+    click(env, doc.querySelector('#composer-voice'));
+    await wait(40);
+    check('6.61: старое APK честно просит обновиться', /обнови/i.test(doc.querySelector('#toast').textContent));
   }
   {
     const fs = require('fs');
@@ -310,6 +380,14 @@ const check = (name, good) => results.push([name, !!good]);
     check('системный запрос RECORD_AUDIO и ответ в onRequestPermissionsResult',
       java.includes('PERMISSION_MICROPHONE') && java.includes('requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}'));
     check('в мосту SyndicateAndroid есть microphoneState()', /@JavascriptInterface\s+public String microphoneState\(\)/.test(java));
+    check('6.61: в мосту SyndicateAndroid есть requestMicrophone()', /@JavascriptInterface\s+public void requestMicrophone\(\)/.test(java));
+    check('6.61: приложение само спрашивает RECORD_AUDIO (askMicrophoneInteractive) и отвечает в страницу (sendMicResult)',
+      java.includes('askMicrophoneInteractive()') && java.includes('__syndicateMicDone('));
+    const friendly = fs.readFileSync(path.join(root, 'static/js/friendly.js'), 'utf8');
+    const iAsk = friendly.indexOf('askAndroidMic()');
+    check('6.61: в вебе микрофон у приложения просят ДО getUserMedia',
+      iAsk > 0 && friendly.indexOf('const micPerm = await askAndroidMic();') > 0
+      && friendly.indexOf('const micPerm = await askAndroidMic();') < friendly.lastIndexOf('getUserMedia({ audio: true })'));
   }
 
   const failed = results.filter(([, ok]) => !ok);
