@@ -11,12 +11,14 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import math
 import os
 import re
 import secrets
 import shutil
+import socket
 import sqlite3
 import sys
 import threading
@@ -24,9 +26,12 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 from contextlib import closing
 from datetime import datetime
+from email.utils import parsedate_to_datetime
 from functools import lru_cache
+from html import unescape as _html_unescape
 from html.parser import HTMLParser
 from typing import List, Optional
 
@@ -211,9 +216,18 @@ CREATE TABLE IF NOT EXISTS messages (
     reply_to   INTEGER,
     media_id   TEXT,
     forward_from TEXT,
-    client_id  TEXT
+    client_id  TEXT,
+    tg_source  TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_messages_chat ON messages(chat_id, id);
+-- 6.43: альбом из Telegram-поста (несколько фото/видео) — ОДНО сообщение, вложения по порядку position.
+-- Раньше каждое фото альбома приезжало отдельным сообщением; теперь один пост = одно сообщение.
+CREATE TABLE IF NOT EXISTS message_media (
+    message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    position   INTEGER NOT NULL,
+    media_id   TEXT NOT NULL,
+    PRIMARY KEY (message_id, position)
+);
 CREATE INDEX IF NOT EXISTS idx_members_user ON chat_members(user_id);
 CREATE TABLE IF NOT EXISTS message_reactions (
     message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
@@ -279,6 +293,16 @@ CREATE TABLE IF NOT EXISTS feed_retries (
     updated_at INTEGER NOT NULL
 );
 -- Откуда дублируем посты в тематические каналы: публичные каналы Telegram (t.me/s/<source>).
+-- 6.44: превью ссылок (og:-теги страниц) — кеш на неделю, чтобы не дёргать сайты на каждое сообщение
+CREATE TABLE IF NOT EXISTS link_previews (
+    url         TEXT PRIMARY KEY,
+    title       TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    image       TEXT NOT NULL DEFAULT '',
+    site        TEXT NOT NULL DEFAULT '',
+    ok          INTEGER NOT NULL DEFAULT 0,
+    fetched_at  INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS tg_sources (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     source       TEXT NOT NULL,
@@ -415,6 +439,9 @@ def init_db() -> None:
             conn.execute("ALTER TABLE messages ADD COLUMN media_id TEXT")
         if "forward_from" not in mcols:
             conn.execute("ALTER TABLE messages ADD COLUMN forward_from TEXT")
+        if "tg_source" not in mcols:
+            # 6.43: из какого Telegram-канала приехал пост — подпись «Переслано из @канал» над постом
+            conn.execute("ALTER TABLE messages ADD COLUMN tg_source TEXT")
         if "edited_at" not in mcols:
             conn.execute("ALTER TABLE messages ADD COLUMN edited_at INTEGER")
         if "client_id" not in mcols:
@@ -909,6 +936,12 @@ class LoginIn(BaseModel):
     password: str
 
 
+class PasswordChangeIn(BaseModel):
+    # 6.58: пользователь меняет свой пароль сам, без администратора
+    current_password: str = Field(min_length=1, max_length=128)
+    new_password: str = Field(min_length=6, max_length=128)
+
+
 class MessageIn(BaseModel):
     text: str = Field(default="", max_length=4000)
     reply_to: Optional[int] = None
@@ -1236,6 +1269,20 @@ def _remove_media_file(media_id: Optional[str]) -> None:
         pass
 
 
+def _message_media_ids(conn: sqlite3.Connection, message_id: int,
+                       primary: Optional[str] = None) -> List[str]:
+    """6.43: все media.id сообщения — основное вложение и вложения-альбом (message_media), без повторов."""
+    ids: List[str] = []
+    if primary:
+        ids.append(primary)
+    for row in conn.execute(
+            "SELECT media_id FROM message_media WHERE message_id = ? ORDER BY position",
+            (message_id,)).fetchall():
+        if row["media_id"] and row["media_id"] not in ids:
+            ids.append(row["media_id"])
+    return ids
+
+
 def chat_hidden_up_to(conn: sqlite3.Connection, chat_id: int, user_id: int) -> int:
     """До какого сообщения включительно чат скрыт у меня. 0 — чат не скрыт."""
     row = conn.execute("SELECT hidden_up_to FROM chat_hidden WHERE chat_id = ? AND user_id = ?",
@@ -1256,12 +1303,13 @@ def _media_row_public(m: sqlite3.Row) -> dict:
     mime = m["mime"] or "application/octet-stream"
     is_image = mime.startswith("image/")
     is_video = mime.startswith("video/")
+    is_audio = mime.startswith("audio/")   # 6.58: голосовые — плеером прямо в ленте
     # 6.38: kind = "video" — такой файл показываем плеером прямо в ленте, а не карточкой «скачать».
     return {"id": m["id"], "url": media_url(m["id"]),
             "width": m["width"], "height": m["height"],
             "size": m["size"], "mime": mime,
             "name": m["name"] if "name" in m.keys() else None,
-            "kind": "image" if is_image else ("video" if is_video else "file")}
+            "kind": "image" if is_image else ("video" if is_video else ("audio" if is_audio else "file"))}
 
 
 def _media_text(media_id: Optional[str], media_name: Optional[str],
@@ -1273,6 +1321,8 @@ def _media_text(media_id: Optional[str], media_name: Optional[str],
         return "Фото"
     if (media_mime or "").startswith("video/"):
         return "Видео"
+    if (media_mime or "").startswith("audio/"):
+        return "Голосовое сообщение"   # 6.58
     return f"Файл: {media_name}" if media_name else "Файл"
 
 
@@ -1306,6 +1356,19 @@ def media_public(conn: sqlite3.Connection, media_id: Optional[str]) -> Optional[
     return _media_row_public(m) if m is not None else None
 
 
+def _message_media_list(conn: sqlite3.Connection, message_id: int,
+                        primary: Optional[dict] = None) -> List[dict]:
+    """6.43: ВСЕ вложения сообщения по порядку. Альбом из Telegram — одно сообщение с несколькими
+    фото/видео (таблица message_media); у обычного сообщения — просто его единственное вложение."""
+    rows = conn.execute(
+        "SELECT md.* FROM message_media mm JOIN media md ON md.id = mm.media_id "
+        "WHERE mm.message_id = ? ORDER BY mm.position", (message_id,)).fetchall()
+    items = [_media_row_public(r) for r in rows]
+    if items:
+        return items
+    return [primary] if primary else []
+
+
 def message_public(row: sqlite3.Row, reply: Optional[dict] = None,
                    media: Optional[dict] = None) -> dict:
     return {
@@ -1321,6 +1384,7 @@ def message_public(row: sqlite3.Row, reply: Optional[dict] = None,
         "reply_to": reply,
         "media": media,
         "forward_from": row["forward_from"] if "forward_from" in row.keys() else None,
+        "tg_source": row["tg_source"] if "tg_source" in row.keys() else None,
         "edited_at": row["edited_at"] if "edited_at" in row.keys() else None,
         "client_id": row["client_id"] if "client_id" in row.keys() else None,
     }
@@ -1393,6 +1457,16 @@ def public_messages(conn: sqlite3.Connection, rows) -> List[dict]:
     for payload in payloads:
         payload["reactions"] = reactions.get(payload["id"], [])
         payload["pinned"] = payload["id"] in pinned
+    # 6.43: все вложения сообщения по порядку (альбом Telegram — несколько фото/видео в одном сообщении)
+    albums: dict = {}
+    for mm in conn.execute(
+            "SELECT mm.message_id AS mid, md.* FROM message_media mm "
+            "JOIN media md ON md.id = mm.media_id "
+            f"WHERE mm.message_id IN ({marks}) ORDER BY mm.message_id, mm.position", ids).fetchall():
+        albums.setdefault(mm["mid"], []).append(_media_row_public(mm))
+    for payload in payloads:
+        payload["media_list"] = albums.get(payload["id"]) or (
+            [payload["media"]] if payload.get("media") else [])
     return payloads
 
 
@@ -1422,6 +1496,15 @@ def chat_payload(conn: sqlite3.Connection, chat_id: int, me_id: int) -> Optional
         "SELECT last_read_id, pinned, muted FROM chat_members WHERE chat_id = ? AND user_id = ?",
         (chat_id, me_id)).fetchone()
     last_read = mine["last_read_id"] if mine else 0
+    # 6.58: в личном чате знаем, до какого сообщения дочитал собеседник — для галочек «прочитано».
+    peer_last_read = None
+    if chat["type"] == "direct":
+        peer_member = next((m for m in members if m["id"] != me_id), None)
+        if peer_member is not None:
+            prow = conn.execute(
+                "SELECT last_read_id FROM chat_members WHERE chat_id = ? AND user_id = ?",
+                (chat_id, peer_member["id"])).fetchone()
+            peer_last_read = prow["last_read_id"] if prow else 0
     unread = conn.execute(
         "SELECT COUNT(*) AS c FROM messages WHERE chat_id = ? AND id > ? AND user_id != ? "
         "AND NOT EXISTS (SELECT 1 FROM message_hidden mh WHERE mh.message_id = messages.id AND mh.user_id = ?)",
@@ -1452,6 +1535,7 @@ def chat_payload(conn: sqlite3.Connection, chat_id: int, me_id: int) -> Optional
             last, reply_public(conn, last["reply_to"]), media_public(conn, last["media_id"]))) if last else None,
         "unread": unread,
         "last_read_id": last_read,
+        "peer_last_read_id": peer_last_read,
         "pinned": bool(mine["pinned"]) if mine else False,
         "muted": bool(mine["muted"]) if mine else False,
         "created_at": chat["created_at"],
@@ -1466,7 +1550,7 @@ def chat_title_for(conn: sqlite3.Connection, chat_id: int, viewer_id: int) -> st
         other = conn.execute(
             "SELECT u.display_name FROM chat_members m JOIN users u ON u.id = m.user_id "
             "WHERE m.chat_id = ? AND m.user_id != ? LIMIT 1", (chat_id, viewer_id)).fetchone()
-        return other["display_name"] if other else "\u041b\u0438\u0447\u043d\u044b\u0439 \u0447\u0430\u0442"
+        return other["display_name"] if other else "\u0417\u0430\u043c\u0435\u0442\u043a\u0438"
     return chat["title"] or "\u0413\u0440\u0443\u043f\u043f\u0430"
 
 
@@ -1517,9 +1601,25 @@ THEMATIC_CHANNELS = [
     },
 ]
 
-FEED_INTERVAL = int(os.environ.get("FEED_INTERVAL", "1200"))   # как часто проверять Telegram-каналы, сек
+FEED_INTERVAL = int(os.environ.get("FEED_INTERVAL", "300"))    # 6.48: как часто проверять Telegram-каналы, сек (было 1200 — 20 минут)
+# 6.50: сколько секунд за один заход качать вложения одного источника. Не влезло — остальные посты
+# остаются «новыми» и уедут в канал следующим заходом: один тяжёлый альбом не держит цикл часами.
+FEED_SOURCE_BUDGET = float(os.environ.get("FEED_SOURCE_BUDGET", "180"))
+# 6.50: сторож обновления: как часто проверять поток/замки и через сколько секунд считать замок зависшим.
+FEED_WATCHDOG_INTERVAL = float(os.environ.get("FEED_WATCHDOG_INTERVAL", "30"))
+FEED_STUCK_SECS = float(os.environ.get("FEED_STUCK_SECS", "900"))
+
+# 6.51: резервный путь к Telegram-каналам. Боевой сервер в РФ (Amvera) периодически не может достучаться до
+# t.me — «Network is unreachable» или таймаут — и тогда новые посты не приезжают вообще. В этом случае те же
+# посты забираем через публичный RSS-мост tg.i-c-a.su: он ходит в Telegram со своей стороны и отдаёт то же самое
+# (ссылки на посты, текст, вложения, время). Адрес моста можно поменять переменной окружения TG_MIRROR_URL.
+TG_MIRROR_URL = os.environ.get("TG_MIRROR_URL", "https://tg.i-c-a.su").rstrip("/")
+TG_MIRROR_TIMEOUT = float(os.environ.get("TG_MIRROR_TIMEOUT", "15"))
+# пока мост отвечает, прямой t.me какое-то время не дёргаем — иначе каждый источник ждёт 15 секунд таймаута
+TG_MIRROR_PREFER_SECS = float(os.environ.get("TG_MIRROR_PREFER_SECS", "600"))
 FEED_FIRST_LIMIT = 10   # сколько постов положить в канал при первом заходе
-FEED_CYCLE_LIMIT = 3    # не больше стольких новых постов за один заход
+# 6.48: FEED_CYCLE_LIMIT (3 новых поста за заход) убран — на повторных заходах публикуются ВСЕ новые посты
+# из окна превью t.me/s (≈20 постов), по порядку; ничего не помечается увиденным «в обход» канала.
 # 6.41: сколько раз пробовать скачать вложение поста, прежде чем сдаться (пост уйдёт без него).
 FEED_MEDIA_RETRY_LIMIT = int(os.environ.get("FEED_MEDIA_RETRY_LIMIT", "4"))
 # 6.38: вложения из постов Telegram. Раньше _fetch_bytes читал ровно 2 МБ и большие фото обрезались —
@@ -1703,18 +1803,29 @@ def _channel_write_forbidden(conn: sqlite3.Connection, chat_id: int, role: str) 
     return role != "admin"
 
 
-def _fetch_bytes(url: str, timeout: float = 12.0) -> bytes:
+def _fetch_bytes(url: str, timeout: float = 12.0, max_bytes=None) -> bytes:
     """Скачать страницу t.me / картинку / видео целиком.
 
     6.38: раньше здесь стояло resp.read(2_000_000) — фото из Telegram больше 2 МБ молча обрезались
     и сохранялись битыми («не все картинки загружаются»). Теперь читаем до FEED_FETCH_MAX_BYTES,
     а если файл не влез — честная ошибка: пост уйдёт без вложения, а не с половинкой картинки.
+    6.50: max_bytes — потолок для этого файла (по типу вложения). Если сервер уже в заголовке
+    Content-Length сказал, что файл больше потолка, — не качаем вовсе: большое видео с t.me иначе
+    тянется впустую целиком, а цикл обновления стоит и не отпускает замок канала.
     """
+    cap = FEED_FETCH_MAX_BYTES if max_bytes is None else min(int(max_bytes), FEED_FETCH_MAX_BYTES)
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Syndicate channel feed)"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        blob = resp.read(FEED_FETCH_MAX_BYTES + 1)
-    if len(blob) > FEED_FETCH_MAX_BYTES:
-        raise ValueError(f"файл больше {FEED_FETCH_MAX_BYTES // (1024 * 1024)} МБ")
+        size = 0
+        try:
+            size = int(str(resp.headers.get("Content-Length") or "0").strip() or 0)
+        except (TypeError, ValueError, AttributeError):
+            size = 0
+        if size and size > cap:
+            raise ValueError(f"файл больше {cap // (1024 * 1024)} МБ (Content-Length {size})")
+        blob = resp.read(cap + 1)
+    if len(blob) > cap:
+        raise ValueError(f"файл больше {cap // (1024 * 1024)} МБ")
     return blob
 
 
@@ -1761,7 +1872,8 @@ def _store_remote_media(conn: sqlite3.Connection, chat_id: int, author_id: int, 
     blob = None
     for attempt in range(2):
         try:
-            blob = _fetch_bytes(url, timeout=45 if video else 25)
+            blob = _fetch_bytes(url, timeout=30 if video else 20,
+                                max_bytes=FEED_VIDEO_MAX_BYTES if video else FEED_IMAGE_MAX_BYTES)
             break
         except Exception:
             if attempt == 0:
@@ -1787,26 +1899,60 @@ def _store_remote_media(conn: sqlite3.Connection, chat_id: int, author_id: int, 
     return media_id
 
 
+FEED_VIDEO_LINK_LINE = "▶ Видео — смотреть в Telegram: "
+
+
+def _feed_with_video_links(text: str, urls: List[str]) -> str:
+    """6.47: в подпись поста — ссылки на посты Telegram, видео из которых не удалось получить файлом.
+
+    t.me для больших видео отдаёт только кадр-обложку («Media is too big», <video src> нет).
+    Раньше этот кадр сохранялся как обычное фото, и видео в канале выглядело статичной картинкой.
+    Теперь картинку не подставляем: к тексту добавляется строка «▶ Видео — смотреть в Telegram: <ссылка>».
+    """
+    links: List[str] = []
+    for url in urls or []:
+        url = (url or "").strip()
+        if url and url not in links:
+            links.append(url)
+    if not links:
+        return text or ""
+    note = "\n".join(FEED_VIDEO_LINK_LINE + url for url in links)
+    base_text = (text or "").rstrip()
+    return (base_text + "\n\n" + note) if base_text else note
+
+
 def _post_to_channel(conn: sqlite3.Connection, chat_id: int, author_id: int,
                      text: str, image_url: str, now: int,
-                     video_url: str = "", require_media: bool = False) -> Optional[dict]:
+                     video_url: str = "", require_media: bool = False,
+                     album: Optional[List[str]] = None,
+                     tg_source: str = "") -> Optional[dict]:
     """Положить новый пост в канал (от имени бота канала): текст и вложение.
 
     6.38: вложение — видео из поста (video_url), если оно скачалось; иначе картинка (первое фото/превью видео).
+    6.43: album — уже сохранённые media.id всех вложений поста по порядку (альбом Telegram: несколько
+    фото/видео). Тогда это ОДНО сообщение с несколькими вложениями, как в источнике, а не пачка сообщений.
+    tg_source — имя Telegram-канала-источника (@канал): показываем над постом «Переслано из …».
     Пост может быть и без подписи — только с вложением. Возвращает payload сообщения для рассылки в сокеты
     или None, если класть нечего (пустой текст и ни одно вложение не скачалось).
     """
     has_text = bool((text or "").strip())
-    if not has_text and not image_url and not video_url:
+    album_ids = [mid for mid in (album or []) if mid]
+    if not has_text and not image_url and not video_url and not album_ids:
         return None
-    media_id = None
-    if video_url:
-        media_id = _store_remote_media(conn, chat_id, author_id, video_url, now, video=True)
-        if not media_id and image_url:
-            # видео не влезло или не скачалось — покажем хотя бы превью (первое фото/кадр)
+    media_ids: List[str] = []
+    if album_ids:
+        media_ids = list(album_ids)
+    else:
+        media_id = None
+        if video_url:
+            # 6.47: видео не скачалось — НЕ подменяем его кадром-картинкой:
+            # пост уйдёт текстом, ссылку на пост в Telegram добавляет вызывающий код.
+            media_id = _store_remote_media(conn, chat_id, author_id, video_url, now, video=True)
+        elif image_url:
             media_id = _store_remote_media(conn, chat_id, author_id, image_url, now)
-    elif image_url:
-        media_id = _store_remote_media(conn, chat_id, author_id, image_url, now)
+        if media_id:
+            media_ids = [media_id]
+    media_id = media_ids[0] if media_ids else None
     # 6.41: вложение поста ждёт повторной попытки — подпись без картинки не публикуем,
     # иначе при следующем заходе пост приедет ещё раз (уже с картинкой и дублем подписи).
     if require_media and not media_id:
@@ -1814,15 +1960,86 @@ def _post_to_channel(conn: sqlite3.Connection, chat_id: int, author_id: int,
     if not has_text and not media_id:
         return None
     cur = conn.execute(
-        "INSERT INTO messages (chat_id, user_id, text, created_at, media_id) VALUES (?,?,?,?,?)",
-        (chat_id, author_id, text or "", now, media_id))
-    return _message_payload(conn, cur.lastrowid)
+        "INSERT INTO messages (chat_id, user_id, text, created_at, media_id, tg_source) "
+        "VALUES (?,?,?,?,?,?)",
+        (chat_id, author_id, text or "", now, media_id, tg_source or None))
+    message_id = cur.lastrowid
+    if len(media_ids) > 1:
+        for pos, mid in enumerate(media_ids):
+            conn.execute(
+                "INSERT INTO message_media (message_id, position, media_id) VALUES (?,?,?)",
+                (message_id, pos, mid))
+    return _message_payload(conn, message_id)
 
 
 # ---- дублирование постов из публичных каналов Telegram (веб-превью t.me/s/<канал>)
 
 _TG_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{3,31}$")
-_TG_LOCK = threading.Lock()  # полный фоновый заход по ВСЕМ каналам (одновременно только один)
+class _LeasedLock:
+    """6.50: замок, который помнит, кто и когда его взял.
+
+    Обычный threading.Lock не отвечает на вопрос «кто его держит и сколько уже». А именно из-за
+    этого «Спорт» мог встать навсегда: поток, взявший замок (ручное обновление или фоновый цикл),
+    завис на скачивании вложения — и все следующие заходы молча пропускали канал.
+    Теперь сторож видит held_for() и может снять зависший замок (force_release), а старый
+    владелец, когда очнётся, свой release() уже не сделает (проверка по owner).
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._owner = None
+        self._since: float = 0.0
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        if timeout is not None and timeout >= 0:
+            ok = self._lock.acquire(blocking, timeout)
+        else:
+            ok = self._lock.acquire(blocking)
+        if ok:
+            self._owner = threading.get_ident()
+            self._since = time.time()
+        return ok
+
+    def release(self) -> None:
+        if self._owner != threading.get_ident():
+            return   # замок уже снят сторожем (или взят другим потоком) — не трогаем чужой
+        self._owner = None
+        self._since = 0.0
+        try:
+            self._lock.release()
+        except RuntimeError:
+            pass
+
+    def busy(self) -> bool:
+        """Замок сейчас кем-то держится."""
+        return self._owner is not None
+
+    def held_for(self) -> float:
+        return (time.time() - self._since) if self._owner is not None else 0.0
+
+    def force_release(self) -> None:
+        self._owner = None
+        self._since = 0.0
+        try:
+            self._lock.release()
+        except RuntimeError:
+            pass
+
+
+_TG_LOCK = _LeasedLock()  # полный фоновый заход по ВСЕМ каналам (одновременно только один)
+
+# 6.50: что сейчас делает фоновое обновление (для админки и /healthz) и «просьба прервать»
+_TG_CYCLE_INFO: dict = {"started_at": 0, "finished_at": 0, "channel": None, "source": None}
+_TG_ABORT_AT: float = 0.0
+
+
+def _tg_should_stop(started_wall: float, budget_end) -> bool:
+    """6.50: пора заканчивать заход по источнику — вышло время (budget_end) или сторож просил прервать."""
+    if _TG_ABORT_AT and started_wall < _TG_ABORT_AT:
+        return True
+    if budget_end is not None and time.monotonic() > budget_end:
+        return True
+    return False
 # 6.36–6.37: ручное обновление канала — не дёргаем t.me чаще, чем раз в N секунд на канал.
 _TG_REFRESH_LOCK = threading.Lock()
 _TG_REFRESH_AT: dict = {}
@@ -2065,6 +2282,158 @@ def _tg_posts(html_text: str, name: str) -> List[dict]:
     return posts
 
 
+# ---- 6.51: резервный путь к постам Telegram-каналов — RSS-мост (см. TG_MIRROR_URL выше)
+# Боевой сервер в РФ время от времени не может достучаться до t.me («Network is unreachable» / таймаут) —
+# тогда посты берём не со страницы t.me/s, а из RSS-моста. Разбор моста даёт тот же вид поста,
+# что _tg_posts: url, текст, вложения по порядку, время; адреса вложений ведут на зеркало (оно же их отдаёт).
+
+
+def _tg_rss_media(node) -> Optional[dict]:
+    """6.51: вложение поста из RSS-моста — <a href="…/media/<канал>/<пост>/файл"><img src="…thumb.jpeg"/></a>.
+
+    Вид тот же, что у _tg_media_items для страницы t.me: {"kind": "photo"|"video", "url", "thumb"}.
+    """
+    if node.tag != "a":
+        return None
+    href = (node.attrs.get("href") or "").strip()
+    if "/media/" not in href:
+        return None
+    thumb = ""
+    for sub in _tg_walk(node):
+        if sub.tag == "img" and not thumb:
+            thumb = (sub.attrs.get("src") or "").strip()
+            break
+    if href.split("?", 1)[0].lower().endswith((".mp4", ".mov", ".webm", ".m4v")):
+        return {"kind": "video", "url": href, "thumb": thumb}
+    return {"kind": "photo", "url": href, "thumb": ""}
+
+
+def _tg_rss_text(node, media: List[dict]) -> str:
+    """6.51: текст поста из описания RSS-моста; ссылки-вложения уходят в media, а не в текст."""
+    parts: List[str] = []
+    for child in node.children:
+        if isinstance(child, str):
+            parts.append(child)
+        elif child.tag == "br":
+            parts.append("\n")
+        elif child.tag in ("script", "style", "img"):
+            continue
+        elif child.tag == "a":
+            item = _tg_rss_media(child)
+            if item is not None:
+                media.append(item)
+                continue
+            inner = _tg_rss_text(child, media)
+            href = child.attrs.get("href") or ""
+            if href.startswith("http") and href not in inner and "t.me/" not in href:
+                inner = f"{inner} ({href})" if inner.strip() else href
+            parts.append(inner)
+        else:
+            parts.append(_tg_rss_text(child, media))
+    return "".join(parts)
+
+
+def _tg_rss_posts(xml_text: str, name: str) -> List[dict]:
+    """6.51: посты канала из RSS-моста (…/rss/<канал>) — в том же виде, что даёт _tg_posts из t.me."""
+    try:
+        root = ET.fromstring(xml_text or "")
+    except Exception:
+        return []
+    name_l = (name or "").lower()
+    posts: List[dict] = []
+    for item in root.findall("./channel/item"):
+        link = (item.findtext("link") or "").strip()
+        match = re.match(r"https?://t\.me/([^/]+)/(\d+)/?$", link)
+        if not match or match.group(1).lower() != name_l:
+            continue
+        post_id = int(match.group(2))
+        media: List[dict] = []
+        try:
+            parser = _TGTreeParser()
+            parser.feed(_html_unescape(item.findtext("description") or ""))
+            parser.close()
+            text = _tg_clean_text(_tg_rss_text(parser.root, media))
+        except Exception:
+            continue
+        images = [it["url"] for it in media if it["kind"] == "photo" and it["url"]]
+        thumb = next((it["thumb"] for it in media if it["kind"] == "video" and it["thumb"]), "")
+        video = next((it["url"] for it in media if it["kind"] == "video" and it["url"]), "")
+        if video and not images and thumb:
+            images = [thumb]
+        ts = 0
+        try:
+            ts = int(parsedate_to_datetime(item.findtext("pubDate") or "").timestamp())
+        except Exception:
+            ts = 0
+        if not text and not media:
+            continue
+        posts.append({"id": post_id, "url": f"https://t.me/{name_l}/{post_id}",
+                      "text": text, "image": images[0] if images else "",
+                      "images": images, "video": video, "thumb": thumb, "ts": ts,
+                      "media": media})
+    posts.sort(key=lambda item: item["id"])
+    return posts
+
+
+_TG_MIRROR_PREFER_UNTIL: float = 0.0   # 6.51: до какого времени ходить в мост раньше, чем в t.me
+
+
+def _tg_fetch_posts(name: str) -> tuple:
+    """6.51: посты канала — с t.me/s, а если тот не ответил — через RSS-мост.
+
+    Возвращает (posts, error): error is None — посты получены. Если пришлось идти в мост, следующие
+    TG_MIRROR_PREFER_SECS секунд сначала пробуем мост (чтобы не ждать таймаута t.me на каждом посте),
+    а t.me — только если мост не ответил.
+    """
+    global _TG_MIRROR_PREFER_UNTIL
+    direct_err = ""
+    mirror_err = ""
+
+    def direct():
+        nonlocal direct_err
+        try:
+            blob = _fetch_bytes(f"https://t.me/s/{urllib.parse.quote(name)}", timeout=15)
+        except Exception as exc:  # noqa: BLE001 — сеть
+            direct_err = f"канал не ответил: {exc}"
+            return None
+        posts = _tg_posts(blob.decode("utf-8", "replace"), name)
+        if not posts:
+            direct_err = "постов не видно: канал закрыт или пуст"
+            return None
+        direct_err = ""
+        return posts
+
+    def mirror():
+        nonlocal mirror_err
+        try:
+            blob = _fetch_bytes(f"{TG_MIRROR_URL}/rss/{urllib.parse.quote(name)}",
+                                timeout=TG_MIRROR_TIMEOUT)
+        except Exception as exc:  # noqa: BLE001 — сеть
+            mirror_err = f"мост не ответил: {exc}"
+            return None
+        posts = _tg_rss_posts(blob.decode("utf-8", "replace"), name)
+        if not posts:
+            mirror_err = "мост: постов не видно"
+            return None
+        mirror_err = ""
+        return posts
+
+    prefer_mirror = time.time() < _TG_MIRROR_PREFER_UNTIL
+    for fetch in ([mirror, direct] if prefer_mirror else [direct, mirror]):
+        posts = fetch()
+        if posts:
+            if fetch is direct:
+                _TG_MIRROR_PREFER_UNTIL = 0.0
+            elif not prefer_mirror:
+                _TG_MIRROR_PREFER_UNTIL = time.time() + TG_MIRROR_PREFER_SECS
+            return posts, None
+    error = direct_err or "постов не видно: канал закрыт или пуст"
+    if mirror_err:
+        error = f"{error}; {mirror_err}"
+    return [], error
+
+
+
 def _kick_tg_cycle(channel_key: Optional[str] = None) -> None:
     """Сразу проверить Telegram-каналы после добавления правила (если фоновые ленты включены).
 
@@ -2083,7 +2452,7 @@ def _tg_channel_lock(channel_key: str) -> threading.Lock:
     with _TG_REFRESH_LOCK:
         lock = _TG_CHANNEL_LOCKS.get(channel_key)
         if lock is None:
-            lock = _TG_CHANNEL_LOCKS[channel_key] = threading.Lock()
+            lock = _TG_CHANNEL_LOCKS[channel_key] = _LeasedLock()
         return lock
 
 
@@ -2100,22 +2469,110 @@ def _tg_sources_for(channel_key: Optional[str]) -> list:
         return conn.execute(sql + " ORDER BY s.id", params).fetchall()
 
 
+# ---- 6.49: одноразовый возврат «потерянных» постов Telegram-каналов
+#
+# Прежние версии (до 6.48) на каждом заходе брали в канал только 3 самых свежих поста, а остальные новые
+# помечали в feed_items увиденными НАВСЕГДА. Такие посты в канал уже не попадали никогда — поэтому после
+# установки 6.48 «свежие посты из Telegram» всё ещё не появлялись: они числились увиденными. Здесь один раз
+# на источник сверяем окно t.me/s с тем, что реально лежит в канале, и снимаем метку с тех, которых в канале нет.
+TG_RECONCILE_MARK = "tg_reconcile_6_49"
+TG_RECONCILE_MAX_AGE = float(os.environ.get("TG_RECONCILE_MAX_AGE", str(3 * 24 * 3600)))  # старше — не воскрешаем
+TG_RECONCILE_SIG = 90  # сколько первых символов текста поста сверяем с сообщением канала
+# 6.50: сверка больше не выключается навсегда. После первого полного возврата она каждый заход
+# «по-тихому» проверяет только то, что помечено увиденным совсем недавно (TG_HEAL_WINDOW секунд):
+# если пост так и не доехал в канал — вернём (не больше TG_HEAL_MAX_TRIES раз на пост).
+TG_HEAL_WINDOW = float(os.environ.get("TG_HEAL_WINDOW", str(6 * 3600)))
+TG_HEAL_MAX_TRIES = 2
+
+
+def _tg_norm_text(text: str) -> str:
+    """Текст для сверки: без разницы в пробелах и переносах."""
+    return " ".join((text or "").split())
+
+
+def _tg_text_in_message(text: str, message: str) -> bool:
+    """6.49: подпись поста уже есть в тексте сообщения канала? Сообщение начинается с подписи поста
+    (к ней могла дописаться ссылка на видео). Для коротких подписей — по границе слова,
+    чтобы «пост 1» не считался найденным в «пост 10»."""
+    if not text or not message:
+        return False
+    if len(text) > TG_RECONCILE_SIG:
+        return message.startswith(text[:TG_RECONCILE_SIG])
+    if not message.startswith(text):
+        return False
+    if len(message) == len(text):
+        return True
+    nxt = message[len(text)]
+    return not (nxt.isalnum() or nxt == "_")
+
+
+def _tg_reconcile_lost(conn: sqlite3.Connection, src, posts: List[dict],
+                       known: set, now: int) -> int:
+    """6.49: посты из окна t.me/s, помеченные увиденными, но отсутствующие в канале, снова становятся
+    «новыми» — заход сразу положит их в канал (старые выше, свежие ниже).
+
+    Один раз на источник (метка в settings). «Уже в канале» — если в сообщениях канала есть текст,
+    содержащий начало подписи поста (первые TG_RECONCILE_SIG символов без пробелов); так же сходятся
+    посты, опубликованные до 6.43 без tg_source, и посты с дописанной ссылкой на видео.
+    Пост без подписи (только вложение) не трогаем: проверить нечем, а дубль хуже пропуска.
+    Старше TG_RECONCILE_MAX_AGE суток не воскрешаем — лента не должна начинаться с древностей.
+    Возвращает, сколько постов возвращено.
+    """
+    name = src["source"]
+    chat_id = src["chat_id"]
+    channel_key = src["channel_key"]
+    mark = f"{TG_RECONCILE_MARK}:{channel_key}:{name.lower()}"
+    full = conn.execute("SELECT 1 FROM settings WHERE key = ?", (mark,)).fetchone() is None
+    marks: dict = {}
+    if not full:
+        # 6.50: недавно помеченные увиденными — когда именно (чтобы не трогать старое)
+        marks = {r["url"]: int(r["created_at"] or 0) for r in conn.execute(
+            "SELECT url, created_at FROM feed_items WHERE chat_id = ?", (chat_id,)).fetchall()}
+    texts = [_tg_norm_text(r["text"]) for r in conn.execute(
+        "SELECT text FROM messages WHERE chat_id = ?", (chat_id,)).fetchall()]
+    restored = 0
+    for post in posts:
+        post_key = f"{post['url']}#{channel_key}"
+        if post_key not in known:
+            continue
+        if not full and marks.get(post_key, 0) < now - TG_HEAL_WINDOW:
+            continue  # помечено давно — это не «только что потеряли»
+        if post.get("ts") and now - int(post["ts"]) > TG_RECONCILE_MAX_AGE:
+            continue
+        text = _tg_norm_text(post.get("text") or "")
+        if not text:
+            continue
+        if any(_tg_text_in_message(text, t) for t in texts):
+            continue  # уже есть в канале
+        if not full:
+            # 6.50: не зацикливаемся — один пост чиним не больше TG_HEAL_MAX_TRIES раз
+            tries_key = f"tg_heal_try:{chat_id}:{post_key}"
+            tries_row = conn.execute("SELECT value FROM settings WHERE key = ?", (tries_key,)).fetchone()
+            tries = int(tries_row["value"]) if tries_row else 0
+            if tries >= TG_HEAL_MAX_TRIES:
+                continue
+            conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
+                         (tries_key, str(tries + 1)))
+        for key in [post_key] + [u for u in list(known) if u.startswith(post_key + "#m")]:
+            conn.execute("DELETE FROM feed_items WHERE chat_id = ? AND url = ?", (chat_id, key))
+            known.discard(key)
+        restored += 1
+    if full:
+        conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (mark, str(now)))
+    return restored
+
+
 def _tg_process_sources(sources) -> int:
     """Пройтись по выбранным строкам tg_sources и положить новые посты в их каналы.
     Вызывается только под замком канала (или каналов): так два одновременных захода не задублируют посты."""
     posted = 0
     for src in sources:
         name = src["source"]
+        src_started = time.time()
+        _TG_CYCLE_INFO["source"] = name
         now = int(time.time())
-        error: Optional[str] = None
-        posts: List[dict] = []
-        try:
-            blob = _fetch_bytes(f"https://t.me/s/{urllib.parse.quote(name)}", timeout=15)
-            posts = _tg_posts(blob.decode("utf-8", "replace"), name)
-            if not posts:
-                error = "постов не видно: канал закрыт или пуст"
-        except Exception as exc:
-            error = f"канал не ответил: {exc}"
+        # 6.51: t.me/s, а если сервер не смог до него достучаться — те же посты через RSS-мост (_tg_fetch_posts)
+        posts, error = _tg_fetch_posts(name)
         payloads: List[dict] = []
         with closing(db()) as conn, conn:
             if error is None:
@@ -2124,20 +2581,38 @@ def _tg_process_sources(sources) -> int:
                     "SELECT url FROM feed_items WHERE chat_id = ?", (chat_id,)).fetchall()}
                 prefix = f"https://t.me/{name.lower()}/"
                 seen_before = any(u.startswith(prefix) for u in known)
+                # 6.49: один раз на источник — вернуть посты, которые прежние версии пометили увиденными
+                # (лимит «3 поста за заход»), но в канал так и не положили.
+                if _tg_reconcile_lost(conn, src, posts, known, now):
+                    known = {r["url"] for r in conn.execute(
+                        "SELECT url FROM feed_items WHERE chat_id = ?", (chat_id,)).fetchall()}
                 unseen = [p for p in posts
                           if f"{p['url']}#{src['channel_key']}" not in known]
-                # Первый заход по этому источнику — до FEED_FIRST_LIMIT постов,
-                # дальше — не больше FEED_CYCLE_LIMIT новых за цикл.
-                limit = FEED_FIRST_LIMIT if not seen_before else FEED_CYCLE_LIMIT
-                skipped = unseen[:-limit] if len(unseen) > limit else []
-                to_post = unseen[-limit:]  # старые раньше, свежие ниже
-                # Старые посты первого захода, не влезшие в лимит, помечаем увиденными сразу:
-                # публиковать их не будем, иначе лента начнётся с древностей.
+                # 6.48: первый заход по источнику — берём FEED_FIRST_LIMIT самых свежих постов окна,
+                # а древний хвост окна помечаем увиденным (лента не должна начинаться с древностей).
+                # На повторных заходах в канал идут ВСЕ новые посты из окна превью t.me/s, по порядку
+                # (старые выше, свежие ниже). Раньше и здесь резалось до FEED_CYCLE_LIMIT = 3 постов за заход,
+                # а всё, что не влезло, помечалось увиденным НАВСЕГДА: при всплеске публикаций в канал
+                # попадали только 3 последних, остальные свежие посты молча терялись —
+                # «нажимаю обновить канал, а новые посты не добавляются».
+                if not seen_before and len(unseen) > FEED_FIRST_LIMIT:
+                    skipped = unseen[:-FEED_FIRST_LIMIT]
+                    to_post = unseen[-FEED_FIRST_LIMIT:]
+                else:
+                    skipped, to_post = [], unseen
                 for post in skipped:
+                    # 6.50: хвост истории помечаем «старьём» (created_at = 0): тихая сверка чинит только
+                    # то, что помечено увиденным недавно, — древний хвост первого захода так и не вернётся.
                     conn.execute(
                         "INSERT OR IGNORE INTO feed_items (url, chat_id, created_at) VALUES (?,?,?)",
-                        (f"{post['url']}#{src['channel_key']}", chat_id, now))
+                        (f"{post['url']}#{src['channel_key']}", chat_id, 0))
+                # 6.50: отпускаем блокировку записи до скачивания вложений и ограничиваем заход по
+                # источнику по времени: длинная очередь (много видео) не должна держать базу и цикл часами.
+                conn.commit()
+                budget_end = (time.monotonic() + FEED_SOURCE_BUDGET) if FEED_SOURCE_BUDGET > 0 else None
                 for post in to_post:
+                    if _tg_should_stop(src_started, budget_end):
+                        break
                     text = post.get("text") or ""
                     images = [u for u in (post.get("images") or []) if u]
                     if not images and post.get("image"):
@@ -2158,8 +2633,11 @@ def _tg_process_sources(sources) -> int:
                                      {"title": "", "description": text}):
                         continue
                     post_key = f"{post['url']}#{src['channel_key']}"
-                    first = True       # подпись ещё не поехала ни в одно сообщение
-                    pending = False    # что-то не скачалось — повторим в следующий заход
+                    # 6.43: альбом из Telegram (несколько фото/видео) — ОДИН пост-сообщение, как в источнике.
+                    # Раньше каждое вложение приезжало отдельным сообщением. Теперь сначала скачиваем все
+                    # вложения поста, потом кладём одно сообщение со всеми (таблица message_media).
+                    todo: List[dict] = []
+                    already = False   # часть вложений уже приехала в прошлый заход (пост старой версии)
                     for idx, item in enumerate(media):
                         item_url = item.get("url") or ""
                         thumb = item.get("thumb") or ""
@@ -2167,30 +2645,36 @@ def _tg_process_sources(sources) -> int:
                             continue
                         item_key = f"{post_key}#m{idx}"
                         if item_key in known:
-                            # это вложение уже опубликовано в прошлый заход (подпись вместе с ним)
-                            first = False
+                            already = True
                             continue
-                        caption = text if first else ""
+                        todo.append({"item": item, "item_key": item_key})
+                    caption = "" if already else text   # подпись уже уехала с первым вложением
+                    pending = False    # что-то не скачалось — повторим в следующий заход, альбом не режем
+                    downloaded: List[str] = []
+                    video_links: List[str] = []   # 6.47: видео, которого нет файлом, — ссылкой на пост в Telegram
+                    for entry in todo:
+                        item = entry["item"]
+                        item_url = item.get("url") or ""
+                        mid = None
                         if item.get("kind") == "video":
-                            payload = _post_to_channel(conn, chat_id, src["created_by"],
-                                                       caption, thumb, now, item_url,
-                                                       require_media=True)
-                        else:
-                            payload = _post_to_channel(conn, chat_id, src["created_by"],
-                                                       caption, item_url, now,
-                                                       require_media=True)
-                        if payload:
-                            payloads.append(payload)
-                            first = False
-                            conn.execute(
-                                "INSERT OR IGNORE INTO feed_items (url, chat_id, created_at) VALUES (?,?,?)",
-                                (item_key, chat_id, now))
-                            conn.execute("DELETE FROM feed_retries WHERE url = ?", (item_key,))
+                            if not item_url:
+                                # 6.47: t.me отдал только кадр-обложку («Media is too big», <video src> нет).
+                                # Раньше кадр сохранялся как фото — видео в канале выглядело картинкой.
+                                # Теперь картинку не подставляем: в подпись пойдёт ссылка на пост в Telegram.
+                                video_links.append(post["url"])
+                                continue
+                            mid = _store_remote_media(conn, chat_id, src["created_by"],
+                                                      item_url, now, video=True)
+                        elif item_url:
+                            mid = _store_remote_media(conn, chat_id, src["created_by"], item_url, now)
+                        if mid:
+                            downloaded.append(mid)
+                            conn.commit()   # 6.50: не держим транзакцию, пока качаем следующее вложение
                             continue
-                        # 6.41: вложение не скачалось — считаем попытку, пост НЕ помечаем
-                        # опубликованным: в следующий заход недокачанные вложения попробуем снова.
+                        # 6.41: вложение не скачалось — считаем попытку, пост НЕ помечаем опубликованным:
+                        # в следующий заход недокачанные вложения попробуем снова.
                         row = conn.execute("SELECT attempts FROM feed_retries WHERE url = ?",
-                                           (item_key,)).fetchone()
+                                           (entry["item_key"],)).fetchone()
                         attempts = (row["attempts"] if row else 0) + 1
                         if attempts < FEED_MEDIA_RETRY_LIMIT:
                             pending = True
@@ -2198,24 +2682,44 @@ def _tg_process_sources(sources) -> int:
                                 "INSERT INTO feed_retries (url, chat_id, attempts, updated_at) "
                                 "VALUES (?,?,?,?) ON CONFLICT(url) DO UPDATE SET "
                                 "attempts = excluded.attempts, updated_at = excluded.updated_at",
-                                (item_key, chat_id, attempts, now))
+                                (entry["item_key"], chat_id, attempts, now))
                         else:
-                            # попытки кончились — сдаёмся и помечаем вложение обработанным
+                            # попытки кончились — сдаёмся по этому вложению и помечаем его обработанным
                             conn.execute(
                                 "INSERT OR IGNORE INTO feed_items (url, chat_id, created_at) VALUES (?,?,?)",
-                                (item_key, chat_id, now))
-                            conn.execute("DELETE FROM feed_retries WHERE url = ?", (item_key,))
+                                (entry["item_key"], chat_id, now))
+                            conn.execute("DELETE FROM feed_retries WHERE url = ?", (entry["item_key"],))
+                            if item.get("kind") == "video":
+                                video_links.append(post["url"])   # 6.47: видео так и не скачалось — ссылкой
+                    conn.commit()   # 6.50: скачанное уже в базе — дальше идём без блокировки записи
                     if pending:
+                        # 6.43: альбом не публикуем по частям — ждём, пока докачается всё вложение поста;
+                        # уже скачанное (без сообщения) убираем, чтобы не висело сиротой и не дублировалось
+                        for mid in downloaded:
+                            conn.execute("DELETE FROM media WHERE id = ?", (mid,))
+                            _remove_media_file(mid)
                         continue
-                    if first and text.strip():
+                    if video_links:
+                        # 6.47: вместо кадра-картинки — ссылка на пост, где видео открывается
+                        caption = _feed_with_video_links(caption, video_links)
+                    payload = None
+                    if downloaded:
+                        # одно сообщение со ВСЕМИ вложениями поста — альбом, как в источнике
+                        payload = _post_to_channel(conn, chat_id, src["created_by"],
+                                                   caption, "", now, album=downloaded,
+                                                   tg_source=name)
+                    elif caption.strip():
                         # вложений не было (или они окончательно не скачались) — хотя бы подпись
                         payload = _post_to_channel(conn, chat_id, src["created_by"],
-                                                   text, "", now)
-                        if payload:
-                            payloads.append(payload)
+                                                   caption, "", now, tg_source=name)
+                    if payload:
+                        payloads.append(payload)
+                        for entry in todo:
+                            conn.execute("DELETE FROM feed_retries WHERE url = ?", (entry["item_key"],))
                     conn.execute(
                         "INSERT OR IGNORE INTO feed_items (url, chat_id, created_at) VALUES (?,?,?)",
                         (post_key, chat_id, now))
+                    conn.commit()   # 6.50: каждый пост — своя транзакция
             conn.execute("UPDATE tg_sources SET last_check = ?, last_error = ? WHERE id = ?",
                          (now, error, src["sid"]))
         posted += len(payloads)
@@ -2271,12 +2775,17 @@ def _tg_manual_refresh(channel_key: str, wait: float) -> dict:
     """
     result: dict = {"posted": 0, "busy": False, "pending": False, "error": None}
     lock = _tg_channel_lock(channel_key)
-    if not lock.acquire(blocking=False):
+    if lock.busy():
         result["busy"] = True
         return result
     done = threading.Event()
 
     def run() -> None:
+        # 6.50: замок с владельцем — берём и отпускаем в одном и том же потоке
+        if not lock.acquire(blocking=False):
+            result["busy"] = True
+            done.set()
+            return
         try:
             result["posted"] = _tg_process_sources(_tg_sources_for(channel_key))
         except Exception as exc:  # noqa: BLE001 — любой сбой не должен оставлять канал «в проверке»
@@ -2328,11 +2837,88 @@ def _announce_channel_posts(chat_id: int, title: str, payloads: List[dict]) -> N
 def _feed_scheduler() -> None:
     time.sleep(5)
     while True:
+        began = time.time()
+        _TG_CYCLE_INFO["started_at"] = int(began)
+        _TG_CYCLE_INFO["channel"] = "все"
+        _TG_CYCLE_INFO["source"] = None
         try:
             _tg_cycle()
         except Exception as exc:
             print(f"[каналы] Telegram-каналы не обновились: {exc}", flush=True)
+        finally:
+            _TG_CYCLE_INFO["finished_at"] = int(time.time())
+            _TG_CYCLE_INFO["last_secs"] = int(time.time() - began)
         time.sleep(FEED_INTERVAL)
+
+
+_FEED_WATCHDOG_THREAD: Optional[threading.Thread] = None
+
+
+def _feed_watchdog_start() -> None:
+    global _FEED_WATCHDOG_THREAD
+    if _FEED_WATCHDOG_THREAD is None or not _FEED_WATCHDOG_THREAD.is_alive():
+        _FEED_WATCHDOG_THREAD = threading.Thread(target=_feed_watchdog,
+                                                 name="syndicate-feeds-wd", daemon=True)
+        _FEED_WATCHDOG_THREAD.start()
+
+
+def _feed_watchdog() -> None:
+    """6.50: сторож фонового обновления Telegram-каналов.
+
+    Зачем: если поток обновления завис (например, на скачивании вложения из t.me) или умер,
+    каналы перестают обновляться молча — «последний пост был в 3:41, и больше ничего».
+    Сторож раз в FEED_WATCHDOG_INTERVAL секунд:
+      * перезапускает поток обновления, если тот умер;
+      * снимает замок (общий цикл или канал), который держат дольше FEED_STUCK_SECS, и запускает
+        новый заход: зависший поток после снятия замка сам досрочно выходит из публикации
+        (см. _tg_should_stop), а новый заход забирает новые посты.
+    """
+    while True:
+        time.sleep(FEED_WATCHDOG_INTERVAL)
+        try:
+            _feed_watchdog_pass()
+        except Exception as exc:  # noqa: BLE001 — сторож сам не должен умирать
+            print(f"[каналы] сторож обновления: {exc}", flush=True)
+
+
+def _feed_watchdog_pass() -> None:
+    """6.50: один обход сторожа (вынесен отдельно — его же проверяет тест)."""
+    global _FEED_THREAD, _TG_ABORT_AT
+    if _FEED_THREAD is None or not _FEED_THREAD.is_alive():
+        _FEED_THREAD = threading.Thread(target=_feed_scheduler, name="syndicate-feeds", daemon=True)
+        _FEED_THREAD.start()
+        print("[каналы] поток обновления не работал — перезапущен", flush=True)
+    stuck_channels = [key for key, lock in list(_TG_CHANNEL_LOCKS.items())
+                      if lock.held_for() > FEED_STUCK_SECS]
+    cycle_stuck = _TG_LOCK.held_for() > FEED_STUCK_SECS
+    if cycle_stuck or stuck_channels:
+        _TG_ABORT_AT = time.time()
+        if cycle_stuck:
+            _TG_LOCK.force_release()
+        for key in stuck_channels:
+            _TG_CHANNEL_LOCKS[key].force_release()
+        names = (["общий цикл"] if cycle_stuck else []) + stuck_channels
+        print(f"[каналы] обновление зависло ({', '.join(names)}) дольше "
+              f"{int(FEED_STUCK_SECS)} с — снимаю замок и запускаю заход заново", flush=True)
+        threading.Thread(target=_tg_cycle, name="syndicate-tg-sync", daemon=True).start()
+
+
+def _tg_feed_status() -> dict:
+    """6.50: что сейчас делает фоновое обновление — для админки и /healthz."""
+    thread = _FEED_THREAD
+    return {
+        "thread": bool(thread is not None and thread.is_alive()),
+        "interval": FEED_INTERVAL,
+        "started_at": _TG_CYCLE_INFO.get("started_at", 0),
+        "finished_at": _TG_CYCLE_INFO.get("finished_at", 0),
+        "last_secs": _TG_CYCLE_INFO.get("last_secs", 0),
+        "channel": _TG_CYCLE_INFO.get("channel"),
+        "source": _TG_CYCLE_INFO.get("source"),
+        "held_sec": int(_TG_LOCK.held_for()),
+        "channels_busy": {k: int(v.held_for()) for k, v in list(_TG_CHANNEL_LOCKS.items())
+                          if v.held_for() > 0},
+        "stuck_after": int(FEED_STUCK_SECS),
+    }
 
 
 # ---- 6.38: чистка постов тематических каналов (раз в неделю всё старше CHANNEL_RETENTION_DAYS дней)
@@ -2361,6 +2947,11 @@ def _purge_channel_posts(now: Optional[int] = None, retention_days: Optional[flo
             if not ids:
                 continue
             media_ids = [r["media_id"] for r in rows if r["media_id"]]
+            # 6.43: у поста-альбома вложений несколько — чистим и их тоже
+            extra_media = [r["media_id"] for r in conn.execute(
+                "SELECT mm.media_id FROM message_media mm JOIN messages m ON m.id = mm.message_id "
+                "WHERE m.chat_id = ? AND m.created_at < ?", (chat_id, cutoff)).fetchall()]
+            media_ids = list(dict.fromkeys(media_ids + extra_media))
             for i in range(0, len(ids), 400):
                 chunk = ids[i:i + 400]
                 marks = ",".join("?" * len(chunk))
@@ -2515,6 +3106,7 @@ async def start_channel_feeds() -> None:
     if _FEED_THREAD is None or not _FEED_THREAD.is_alive():
         _FEED_THREAD = threading.Thread(target=_feed_scheduler, name="syndicate-feeds", daemon=True)
         _FEED_THREAD.start()
+    _feed_watchdog_start()
 
 
 @app.get("/")
@@ -2565,6 +3157,8 @@ def healthz():
             "db": info["db"], "persistent": info["persistent"],
             "journal": journal, "db_ms": db_ms,
             "web": _web_version(),
+            "feed_finished": _TG_CYCLE_INFO.get("finished_at", 0),
+            "feed_held": int(_TG_LOCK.held_for()),
             "secret": "env" if os.environ.get("SECRET_KEY") else "file"}
 
 
@@ -2618,6 +3212,22 @@ def login(data: LoginIn):
 @app.get("/api/me")
 def me(user=Depends(current_user)):
     return user_public(user)
+
+
+@app.post("/api/me/password")
+async def change_my_password(data: PasswordChangeIn, user=Depends(current_user)):
+    """6.58: сменить свой пароль. Текущий пароль — обязательное подтверждение,
+    чтобы чужой человек за открытым телефоном не переставил пароль молча."""
+    ok = await asyncio.to_thread(verify_password, data.current_password, user["password_hash"])
+    if not ok:
+        raise HTTPException(403, "\u0422\u0435\u043a\u0443\u0449\u0438\u0439 \u043f\u0430\u0440\u043e\u043b\u044c \u043d\u0435\u0432\u0435\u0440\u043d\u044b\u0439")
+    if data.current_password == data.new_password:
+        raise HTTPException(400, "\u041d\u043e\u0432\u044b\u0439 \u043f\u0430\u0440\u043e\u043b\u044c \u0441\u043e\u0432\u043f\u0430\u0434\u0430\u0435\u0442 \u0441 \u0442\u0435\u043a\u0443\u0449\u0438\u043c \u2014 \u043f\u0440\u0438\u0434\u0443\u043c\u0430\u0439 \u0434\u0440\u0443\u0433\u043e\u0439")
+    password_hash = await asyncio.to_thread(hash_password, data.new_password)
+    with closing(db()) as conn, conn:
+        conn.execute("UPDATE users SET password_hash = ? WHERE id = ?",
+                     (password_hash, user["id"]))
+    return {"ok": True}
 
 
 @app.get("/api/avatar/{user_id}")
@@ -2749,12 +3359,13 @@ def get_media(media_id: str, download: int = 0, user=Depends(current_user)):
         name = _download_name(row["name"] if "name" in row.keys() else None, mime, media_id)
     is_image = mime.startswith("image/")
     is_video = mime.startswith("video/")
+    is_audio = mime.startswith("audio/")   # 6.58: голосовые — inline, <audio> играет сразу
     # Чужой HTML/SVG под видом «файла» не должен открываться в нашем домене:
     # всё, что не картинка и не видео, отдаём только как скачиваемый файл.
     # 6.38: видео (mp4/webm — мы сами определили тип по байтам) отдаём inline: <video> проигрывает его
     # прямо в ленте; перемотка идёт Range-запросами, их FileResponse обрабатывает сам.
     headers = {"Cache-Control": "private, max-age=31536000, immutable"}
-    if (is_image or is_video) and not download:
+    if (is_image or is_video or is_audio) and not download:
         headers["Content-Disposition"] = _content_disposition(name, inline=True)
         media_type = mime
     else:
@@ -2814,7 +3425,7 @@ def list_chats(user=Depends(current_user)):
 
         members: dict = {}
         for r in conn.execute(
-                "SELECT cm.chat_id AS chat_id, cm.role AS member_role, u.* FROM chat_members cm "
+                "SELECT cm.chat_id AS chat_id, cm.role AS member_role, cm.last_read_id AS member_last_read, u.* FROM chat_members cm "
                 "JOIN users u ON u.id = cm.user_id "
                 f"WHERE cm.chat_id IN ({marks}) ORDER BY u.display_name", ids).fetchall():
             members.setdefault(r["chat_id"], []).append(r)
@@ -2842,6 +3453,15 @@ def list_chats(user=Depends(current_user)):
             "AND msg.id > COALESCE(ch.hidden_up_to, 0) "
             "AND NOT EXISTS (SELECT 1 FROM message_hidden mh WHERE mh.message_id = msg.id AND mh.user_id = ?) "
             "GROUP BY msg.chat_id", [me_id, me_id, *ids, me_id, me_id]).fetchall()}
+
+        # 6.58: в личке — до какого сообщения дочитал собеседник (галочки «прочитано» на клиенте)
+        peer_read = {}
+        for r in rows:
+            if r["type"] != "direct":
+                continue
+            for m in members.get(r["id"], []):
+                if m["id"] != me_id:
+                    peer_read[r["id"]] = m["member_last_read"] or 0
 
         photos = _avatar_ids()
         group_photos = _group_avatar_ids()
@@ -2877,6 +3497,7 @@ def list_chats(user=Depends(current_user)):
                 "last_message": last_by_chat.get(cid),
                 "unread": unread.get(cid, 0),
                 "last_read_id": row["my_last_read"] or 0,
+                "peer_last_read_id": peer_read.get(cid) if row["type"] == "direct" else None,
                 "pinned": bool(row["my_pinned"]),
                 "muted": bool(row["my_muted"]),
                 "created_at": row["created_at"],
@@ -2889,9 +3510,10 @@ def list_chats(user=Depends(current_user)):
 
 @app.post("/api/chats/direct/{other_id}")
 async def open_direct(other_id: int, user=Depends(current_user)):
-    if other_id == user["id"]:
-        raise HTTPException(400, "Нельзя открыть чат с самим собой")
-    key = f"{min(user['id'], other_id)}:{max(user['id'], other_id)}"
+    """6.58: чат с самим собой — «Избранное» (заметки себе); раньше был запрещён."""
+    self_chat = other_id == user["id"]
+    key = (f"{user['id']}:{user['id']}" if self_chat
+           else f"{min(user['id'], other_id)}:{max(user['id'], other_id)}")
     now = int(time.time())
     with closing(db()) as conn, conn:
         other = conn.execute("SELECT * FROM users WHERE id = ?", (other_id,)).fetchone()
@@ -2903,7 +3525,7 @@ async def open_direct(other_id: int, user=Depends(current_user)):
                 "INSERT INTO chats (type, direct_key, created_by, created_at) "
                 "VALUES ('direct', ?, ?, ?)", (key, user["id"], now))
             chat_id = cur.lastrowid
-            for uid in (user["id"], other_id):
+            for uid in {user["id"], other_id}:
                 conn.execute(
                     "INSERT INTO chat_members (chat_id, user_id, role, joined_at) "
                     "VALUES (?,?,?,?)", (chat_id, uid, "member", now))
@@ -2912,10 +3534,10 @@ async def open_direct(other_id: int, user=Depends(current_user)):
         payload = chat_payload(conn, chat_id, user["id"])
     created = chat is None
     with closing(db()) as conn:
-        for uid in (user["id"], other_id):
+        for uid in {user["id"], other_id}:
             await hub.send(uid, {"type": "chat_upsert",
                                  "chat": chat_payload(conn, chat_id, uid)})
-    if created:
+    if created and not self_chat:
         push_soon([other_id], {"title": "\u041d\u043e\u0432\u044b\u0439 \u0447\u0430\u0442",
                                       "body": f"{user['display_name']} \u043d\u0430\u0447\u0430\u043b \u043f\u0435\u0440\u0435\u043f\u0438\u0441\u043a\u0443 \u0441 \u0442\u043e\u0431\u043e\u0439",
                                       "url": f"/?chat={chat_id}",
@@ -2985,6 +3607,234 @@ def get_messages(chat_id: int, before: Optional[int] = None, around_id: Optional
         return public_messages(conn, list(reversed(rows)))
 
 
+# ---------------------------------------------------------------- 6.44: превью ссылок
+
+LINK_PREVIEW_TTL = 7 * 24 * 3600
+LINK_PREVIEW_MAX_BYTES = 180_000
+
+
+def _lp_public_url(url: str) -> bool:
+    """Можно ли серверу сходить по этой ссылке: только http(s) и только публичный адрес.
+
+    Ссылку присылает пользователь, а качает страницу сервер — поэтому localhost, 127.*, 10.*,
+    192.168.*, 169.254.* и прочие внутренние адреса запрещены (иначе через превью можно
+    было бы ходить во внутреннюю сеть)."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return False
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        return False
+    try:
+        infos = socket.getaddrinfo(parts.hostname, parts.port or (443 if parts.scheme == "https" else 80),
+                                   proto=socket.IPPROTO_TCP)
+    except (OSError, UnicodeError):
+        return False
+    if not infos:
+        return False
+    for info in infos:
+        try:
+            ip = ipaddress.ip_address(str(info[4][0]).split("%")[0])
+        except ValueError:
+            return False
+        if (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved
+                or ip.is_multicast or ip.is_unspecified):
+            return False
+    return True
+
+
+class _LPRedirect(urllib.request.HTTPRedirectHandler):
+    """Редирект разрешаем только туда, куда можно было бы сходить и напрямую."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _lp_public_url(newurl):
+            raise urllib.error.HTTPError(newurl, code, "redirect to non-public address", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+class _LParser(HTMLParser):
+    """Достаёт из HTML <title> и мета-теги og: / twitter: / description."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.meta: dict = {}
+        self.title = ""
+        self._in_title = False
+        self._buf: list = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "meta":
+            a = {k.lower(): (v or "") for k, v in attrs}
+            key = (a.get("property") or a.get("name") or "").strip().lower()
+            if key and key not in self.meta:
+                self.meta[key] = (a.get("content") or "").strip()
+        elif tag == "title":
+            self._in_title = True
+
+    def handle_endtag(self, tag):
+        if tag == "title" and self._in_title:
+            self._in_title = False
+            self.title = " ".join("".join(self._buf).split())
+
+    def handle_data(self, data):
+        if self._in_title:
+            self._buf.append(data)
+
+
+def _lp_clean(value, limit: int = 300) -> str:
+    return " ".join(str(value or "").split())[:limit]
+
+
+def _lp_parse(html: str, base_url: str) -> dict:
+    p = _LParser()
+    try:
+        p.feed(html)
+    except Exception:
+        pass
+    meta = p.meta
+
+    def pick(*keys: str) -> str:
+        for key in keys:
+            val = _lp_clean(meta.get(key, ""))
+            if val:
+                return val
+        return ""
+
+    title = pick("og:title", "twitter:title") or _lp_clean(p.title, 200)
+    description = pick("og:description", "twitter:description", "description")
+    site = pick("og:site_name")[:60]
+    image = (meta.get("og:image") or meta.get("twitter:image") or "").strip()
+    if image:
+        image = urllib.parse.urljoin(base_url, image)
+        if not image.lower().startswith(("http://", "https://")):
+            image = ""
+    return {"title": title[:200], "description": description[:400], "image": image[:1000], "site": site}
+
+
+def _lp_fetch(url: str) -> Optional[dict]:
+    """Скачать страницу и вытащить превью. None — не получилось (сайт не ответил / это не HTML)."""
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "Mozilla/5.0 (compatible; Syndicate link preview)",
+        "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5",
+        "Accept-Language": "ru,en;q=0.8",
+    })
+    opener = urllib.request.build_opener(_LPRedirect)
+    try:
+        with opener.open(req, timeout=6) as resp:
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            if ctype and "html" not in ctype:
+                return None
+            raw = resp.read(LINK_PREVIEW_MAX_BYTES)
+            charset = resp.headers.get_content_charset() or "utf-8"
+    except Exception:
+        return None
+    try:
+        html = raw.decode(charset, errors="ignore")
+    except LookupError:
+        html = raw.decode("utf-8", errors="ignore")
+    return _lp_parse(html, url)
+
+
+def _lp_row(row) -> dict:
+    return {"url": row["url"], "title": row["title"], "description": row["description"],
+            "image": row["image"], "site": row["site"], "ok": bool(row["ok"])}
+
+
+@app.get("/api/link-preview")
+def link_preview(url: str, user=Depends(current_user)):
+    """6.44: карточка ссылки для сообщения — заголовок, описание, картинка (og:-теги).
+
+    Ответ кешируется в link_previews на неделю, включая неудачу (ok: false): иначе один и тот же
+    недоступный сайт дёргался бы на каждое сообщение."""
+    url = (url or "").strip()
+    if len(url) > 2048 or not url.lower().startswith(("http://", "https://")):
+        raise HTTPException(400, "Нужна ссылка http:// или https://")
+    now = int(time.time())
+    with closing(db()) as conn:
+        row = conn.execute("SELECT * FROM link_previews WHERE url = ?", (url,)).fetchone()
+        if row is not None and now - int(row["fetched_at"]) < LINK_PREVIEW_TTL:
+            return _lp_row(row)
+    if not _lp_public_url(url):
+        return {"url": url, "title": "", "description": "", "image": "", "site": "", "ok": False}
+    data = _lp_fetch(url)
+    ok = bool(data and (data["title"] or data["description"] or data["image"]))
+    value = data if ok else {"title": "", "description": "", "image": "", "site": ""}
+    with closing(db()) as conn, conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO link_previews (url, title, description, image, site, ok, fetched_at) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (url, value["title"], value["description"], value["image"], value["site"],
+             1 if ok else 0, now))
+    return {"url": url, "title": value["title"], "description": value["description"],
+            "image": value["image"], "site": value["site"], "ok": ok}
+
+
+@app.get("/api/chats/{chat_id}/export")
+async def export_chat(chat_id: int, format: str = "txt", user=Depends(current_user)):
+    """6.44: выгрузить переписку чата одним файлом.
+
+    txt — человекочитаемый текст («[дата] Автор: сообщение»), json — те же сообщения, что отдаёт
+    /api/chats/{id}/messages. Скрытое «у себя» в выгрузку не попадает.
+    Файл отдаётся вложением: в браузере скачивается сам, в APK — через тот же мост saveFile,
+    что и медиа (ссылка с токеном в query, как у /api/media)."""
+    with closing(db()) as conn:
+        member = conn.execute(
+            "SELECT role FROM chat_members WHERE chat_id = ? AND user_id = ?",
+            (chat_id, user["id"])).fetchone()
+        if not member:
+            raise HTTPException(403, "Нет доступа к этому чату")
+        chat = conn.execute("SELECT * FROM chats WHERE id = ?", (chat_id,)).fetchone()
+        if chat is None:
+            raise HTTPException(404, "Чат не найден")
+        if chat["type"] == "direct":
+            other = conn.execute(
+                "SELECT u.display_name FROM chat_members cm JOIN users u ON u.id = cm.user_id "
+                "WHERE cm.chat_id = ? AND cm.user_id != ?", (chat_id, user["id"])).fetchone()
+            title = other["display_name"] if other else "Личный чат"
+        else:
+            title = chat["title"] or ("Канал" if chat["is_channel"] else "Группа")
+        hidden_up_to = chat_hidden_up_to(conn, chat_id, user["id"])
+        rows = conn.execute(
+            "SELECT msg.*, u.display_name AS author_name, u.avatar_color AS author_color, "
+            "u.avatar_ver AS author_avatar_ver FROM messages msg JOIN users u ON u.id = msg.user_id "
+            "WHERE msg.chat_id = ? AND msg.id > ? "
+            "AND NOT EXISTS (SELECT 1 FROM message_hidden mh WHERE mh.message_id = msg.id AND mh.user_id = ?) "
+            "ORDER BY msg.id ASC LIMIT 5000", (chat_id, hidden_up_to, user["id"])).fetchall()
+        msgs = public_messages(conn, rows)
+    now = int(time.time())
+    if format == "json":
+        return {"chat": {"id": chat["id"], "type": chat["type"], "title": title,
+                          "is_channel": bool(chat["is_channel"])},
+                "exported_at": now, "messages": msgs}
+    lines = [f"Переписка «{title}»",
+             f"Синдикат · выгружено {time.strftime('%d.%m.%Y %H:%M', time.localtime(now))} · сообщений: {len(msgs)}",
+             ""]
+    for m in msgs:
+        body = (m.get("text") or "").strip()
+        tags = []
+        for md in (m.get("media_list") or []):
+            kind = md.get("kind")
+            if kind == "video": tags.append("[видео]")
+            elif kind == "file": tags.append(f"[файл: {md.get('name') or 'файл'}]")
+            else: tags.append("[фото]")
+        if tags:
+            body = (body + " " if body else "") + " ".join(tags)
+        who = m.get("author_name") or "?"
+        ts = time.strftime("%d.%m.%Y %H:%M", time.localtime(m.get("created_at") or 0))
+        lines.append(f"[{ts}] {who}: {body}")
+        reply = m.get("reply_to")
+        if reply:
+            rtext = " ".join((reply.get("text") or "").split())[:120]
+            lines.append(f"    ↪ в ответ на {reply.get('author_name') or '?'}: {rtext}")
+    text = "\n".join(lines) + "\n"
+    safe_title = re.sub(r'[\\/:*?"<>|\s]+', "_", title).strip("_")[:60] or "chat"
+    fname = f"chat-{safe_title}-{time.strftime('%Y%m%d-%H%M', time.localtime(now))}.txt"
+    resp = Response(content=text, media_type="text/plain; charset=utf-8")
+    resp.headers["Content-Disposition"] = (
+        "attachment; filename=\"export.txt\"; filename*=UTF-8''" + urllib.parse.quote(fname))
+    return resp
+
+
 @app.post("/api/chats/{chat_id}/refresh")
 async def refresh_channel(chat_id: int, user=Depends(current_user)):
     """6.36–6.37: обновить тематический канал вручную — проверить ТОЛЬКО его Telegram-источники прямо сейчас.
@@ -3040,8 +3890,11 @@ def _message_row(conn: sqlite3.Connection, msg_id: int) -> sqlite3.Row:
 
 def _message_payload(conn: sqlite3.Connection, msg_id: int) -> dict:
     row = _message_row(conn, msg_id)
-    return _decorate_message(conn, message_public(
-        row, reply_public(conn, row["reply_to"]), media_public(conn, row["media_id"])))
+    media = media_public(conn, row["media_id"])
+    payload = _decorate_message(conn, message_public(
+        row, reply_public(conn, row["reply_to"]), media))
+    payload["media_list"] = _message_media_list(conn, msg_id, media)
+    return payload
 
 
 def _message_preview(text: str, media: Optional[dict]) -> str:
@@ -3192,7 +4045,7 @@ def _clean_file_name(name: str) -> str:
 @app.post("/api/chats/{chat_id}/files")
 async def upload_file(chat_id: int, request: Request, name: str = "", text: str = "",
                       reply_to: Optional[int] = None, client_id: str = "",
-                      user=Depends(current_user)):
+                      voice: int = 0, user=Depends(current_user)):
     """Прислать файл (документ, архив, видео…) — тело запроса и есть файл.
 
     Содержимое едет как есть, без base64: 20 МБ файла — это 20 МБ, а не 27 МБ
@@ -3211,6 +4064,17 @@ async def upload_file(chat_id: int, request: Request, name: str = "", text: str 
         raise HTTPException(413, f"\u0424\u0430\u0439\u043b \u0431\u043e\u043b\u044c\u0448\u0435 {MAX_FILE_BYTES // (1024 * 1024)} \u041c\u0411")
     # 6.38: картинка, видео (mp4/webm/ogg) или файл — по содержимому, а не по расширению.
     mime = _media_mime(blob) or "application/octet-stream"
+    if voice:
+        # 6.58: голосовое из MediaRecorder. По байтам webm/ogg/mp4 — это тот же контейнер, что и видео,
+        # но пользователь сказал «голосовое» — значит, аудио (иначе приедет видеоплеером).
+        if blob[:4] == b"\x1a\x45\xdf\xa3":
+            mime = "audio/webm"
+        elif blob[:4] == b"OggS":
+            mime = "audio/ogg"
+        elif len(blob) >= 12 and blob[4:8] == b"ftyp":
+            mime = "audio/mp4"
+        elif blob[:3] == b"ID3" or blob[:2] == b"\xff\xfb":
+            mime = "audio/mpeg"
     now = int(time.time())
     with closing(db()) as conn, conn:
         member = conn.execute(
@@ -3293,30 +4157,39 @@ async def forward_message(chat_id: int, data: ForwardIn, user=Depends(current_us
             (src["chat_id"], user["id"])).fetchone()
         if not source_member:
             raise HTTPException(403, "\u041d\u0435\u0442 \u0434\u043e\u0441\u0442\u0443\u043f\u0430 \u043a \u0438\u0441\u0445\u043e\u0434\u043d\u043e\u043c\u0443 \u0441\u043e\u043e\u0431\u0449\u0435\u043d\u0438\u044e")
-        media_id = None
-        if src["media_id"]:
-            m = conn.execute("SELECT * FROM media WHERE id = ?", (src["media_id"],)).fetchone()
-            src_path = _media_path(src["media_id"])
-            if m is not None and os.path.exists(src_path):
-                media_id = secrets.token_hex(16)
-                try:
-                    os.makedirs(MEDIA_DIR, exist_ok=True)
-                    shutil.copyfile(src_path, _media_path(media_id))
-                except OSError as exc:
-                    raise HTTPException(500, f"\u041d\u0435 \u0443\u0434\u0430\u043b\u043e\u0441\u044c \u043f\u0435\u0440\u0435\u0441\u043b\u0430\u0442\u044c \u0432\u043b\u043e\u0436\u0435\u043d\u0438\u0435: {exc}")
-                conn.execute(
-                    "INSERT INTO media (id, chat_id, user_id, mime, width, height, size, created_at, name) "
-                    "VALUES (?,?,?,?,?,?,?,?,?)",
-                    (media_id, chat_id, user["id"], m["mime"], m["width"], m["height"],
-                     m["size"], now, m["name"] if "name" in m.keys() else None))
+        # 6.43: пересылаем ВСЕ вложения сообщения по порядку (альбом Telegram — несколько фото/видео)
+        copied_ids: List[str] = []
+        for src_media in _message_media_ids(conn, src["id"], src["media_id"]):
+            m = conn.execute("SELECT * FROM media WHERE id = ?", (src_media,)).fetchone()
+            src_path = _media_path(src_media)
+            if m is None or not os.path.exists(src_path):
+                continue
+            new_id = secrets.token_hex(16)
+            try:
+                os.makedirs(MEDIA_DIR, exist_ok=True)
+                shutil.copyfile(src_path, _media_path(new_id))
+            except OSError as exc:
+                raise HTTPException(500, f"Не удалось переслать вложение: {exc}")
+            conn.execute(
+                "INSERT INTO media (id, chat_id, user_id, mime, width, height, size, created_at, name) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
+                (new_id, chat_id, user["id"], m["mime"], m["width"], m["height"],
+                 m["size"], now, m["name"] if "name" in m.keys() else None))
+            copied_ids.append(new_id)
+        media_id = copied_ids[0] if copied_ids else None
         text = (src["text"] or "").strip()
         if not text and not media_id:
-            raise HTTPException(400, "\u0412 \u0441\u043e\u043e\u0431\u0449\u0435\u043d\u0438\u0438 \u043d\u0435\u0447\u0435\u0433\u043e \u043f\u0435\u0440\u0435\u0441\u044b\u043b\u0430\u0442\u044c")
+            raise HTTPException(400, "В сообщении нечего пересылать")
         cur = conn.execute(
             "INSERT INTO messages (chat_id, user_id, text, created_at, reply_to, media_id, forward_from) "
             "VALUES (?,?,?,?,?,?,?)",
             (chat_id, user["id"], text, now, None, media_id, src["author_name"]))
         msg_id = cur.lastrowid
+        if len(copied_ids) > 1:
+            for pos, mid in enumerate(copied_ids):
+                conn.execute(
+                    "INSERT INTO message_media (message_id, position, media_id) VALUES (?,?,?)",
+                    (msg_id, pos, mid))
         payload = _message_payload(conn, msg_id)
         conn.execute("UPDATE chat_members SET last_read_id = ? WHERE chat_id = ? AND user_id = ?",
                      (msg_id, chat_id, user["id"]))
@@ -3535,6 +4408,7 @@ async def delete_message(chat_id: int, message_id: int, scope: str = "me",
     me_id = user["id"]
     now = int(time.time())
     media_id = None
+    media_ids: List[str] = []
     with closing(db()) as conn, conn:
         member = conn.execute(
             "SELECT 1 FROM chat_members WHERE chat_id = ? AND user_id = ?",
@@ -3557,12 +4431,15 @@ async def delete_message(chat_id: int, message_id: int, scope: str = "me",
             if not can_all:
                 raise HTTPException(403, "Удалить у всех может автор, а в группе — ещё и её создатель")
             media_id = msg["media_id"]
+            # 6.43: у поста-альбома вложений несколько — стираем все, а не только первое
+            media_ids = _message_media_ids(conn, message_id, media_id)
             conn.execute("DELETE FROM messages WHERE id = ?", (message_id,))
             conn.execute("UPDATE messages SET reply_to = NULL WHERE reply_to = ?", (message_id,))
-            if media_id:
-                conn.execute("DELETE FROM media WHERE id = ?", (media_id,))
+            for mid in media_ids:
+                conn.execute("DELETE FROM media WHERE id = ?", (mid,))
     if scope == "all":
-        _remove_media_file(media_id)
+        for mid in media_ids:
+            _remove_media_file(mid)
         await hub.broadcast(members, {"type": "message_deleted", "chat_id": chat_id,
                                       "message_id": message_id, "scope": "all"})
     else:
@@ -3964,8 +4841,9 @@ def revoke_group_invite(chat_id: int, user=Depends(current_user)):
 
 
 def _invite_row(conn: sqlite3.Connection, code: str):
+    # 6.52: по ссылке приходят не только в группы, но и в личные тематические каналы — нужен c.is_channel.
     return conn.execute(
-        "SELECT i.chat_id, c.title, c.type, c.created_by, c.avatar_ver "
+        "SELECT i.chat_id, c.title, c.type, c.created_by, c.avatar_ver, c.is_channel, c.channel_owner_id "
         "FROM group_invites i JOIN chats c ON c.id = i.chat_id "
         "WHERE i.code = ? AND c.type = 'group'", (code,)).fetchone()
 
@@ -3981,7 +4859,9 @@ def peek_group_invite(code: str, user=Depends(current_user)):
                              (row["chat_id"],)).fetchone()["c"]
         already = conn.execute("SELECT 1 FROM chat_members WHERE chat_id = ? AND user_id = ?",
                                (row["chat_id"], user["id"])).fetchone()
-    return {"chat_id": row["chat_id"], "title": row["title"] or "Группа", "members": count,
+    is_channel = bool(row["is_channel"])
+    return {"chat_id": row["chat_id"], "title": row["title"] or ("Канал" if is_channel else "Группа"),
+            "members": count, "is_channel": is_channel,
             "avatar": group_avatar_url(row["chat_id"], row["avatar_ver"],
                                        os.path.exists(_group_avatar_path(row["chat_id"]))),
             "already_member": bool(already)}
@@ -4010,16 +4890,18 @@ async def join_group_by_invite(code: str, user=Depends(current_user)):
         packets = [(uid, chat_payload(conn, chat_id, uid)) for uid in members]
         muted = {r["user_id"] for r in conn.execute(
             "SELECT user_id FROM chat_members WHERE chat_id = ? AND muted = 1", (chat_id,)).fetchall()}
-        title = row["title"] or "Группа"
+        title = row["title"] or ("Канал" if row["is_channel"] else "Группа")
     for uid, packet in packets:
         if packet:
             await hub.send(uid, {"type": "chat_upsert", "chat": packet})
     if not already:
         targets = [uid for uid in members if uid != user["id"] and uid not in muted]
         if targets:
-            push_soon(targets, {"title": "Новый участник",
-                                "body": f"{user['display_name']} вступил в группу «{title}»",
-                                "url": f"/?chat={chat_id}", "tag": f"chat-{chat_id}"})
+            push_soon(targets, {"title": "Новый подписчик" if row["is_channel"] else "Новый участник",
+                            "body": (f"{user['display_name']} подписался на канал «{title}»"
+                                     if row["is_channel"] else
+                                     f"{user['display_name']} вступил в группу «{title}»"),
+                            "url": f"/?chat={chat_id}", "tag": f"chat-{chat_id}"})
     chat = next((packet for uid, packet in packets if uid == user["id"] and packet), None)
     return {"joined": not already, "chat": chat}
 
@@ -4604,7 +5486,8 @@ def _tg_source_rows(conn: sqlite3.Connection) -> List[dict]:
 def admin_tg_sources(admin=Depends(require_admin)):
     """Правила дублирования из Telegram: откуда тянем и в какой тематический канал кладём."""
     with closing(db()) as conn:
-        return {"sources": _tg_source_rows(conn), "channels": _thematic_channel_list(conn)}
+        return {"sources": _tg_source_rows(conn), "channels": _thematic_channel_list(conn),
+                "feed": _tg_feed_status()}
 
 
 @app.post("/api/admin/tg-sources")
@@ -4662,13 +5545,16 @@ async def admin_delete_message(message_id: int, admin=Depends(require_admin)):
         if msg is None:
             raise HTTPException(404, "Сообщение не найдено")
         chat_id, media_id = msg["chat_id"], msg["media_id"]
+        # 6.43: у поста-альбома вложений несколько — стираем все, а не только первое
+        media_ids = _message_media_ids(conn, message_id, media_id)
         conn.execute("DELETE FROM messages WHERE id = ?", (message_id,))
         conn.execute("UPDATE messages SET reply_to = NULL WHERE reply_to = ?", (message_id,))
         conn.execute("DELETE FROM pinned_messages WHERE message_id = ?", (message_id,))
-        if media_id:
-            conn.execute("DELETE FROM media WHERE id = ?", (media_id,))
+        for mid in media_ids:
+            conn.execute("DELETE FROM media WHERE id = ?", (mid,))
         members = chat_member_ids(conn, chat_id)
-    _remove_media_file(media_id)
+    for mid in media_ids:
+        _remove_media_file(mid)
     await hub.broadcast(members, {"type": "message_deleted", "chat_id": chat_id,
                                   "message_id": message_id, "scope": "all"})
     return {"ok": True, "chat_id": chat_id, "message_id": message_id}

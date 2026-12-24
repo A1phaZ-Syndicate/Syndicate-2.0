@@ -28,6 +28,7 @@ import android.view.ViewGroup;
 import android.webkit.CookieManager;
 import android.webkit.DownloadListener;
 import android.webkit.JavascriptInterface;
+import android.webkit.PermissionRequest;
 import android.webkit.URLUtil;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
@@ -72,6 +73,7 @@ public class MainActivity extends Activity {
 
     private static final int PERMISSION_NOTIFICATIONS = 101;
     private static final int PERMISSION_STORAGE = 102;
+    private static final int PERMISSION_MICROPHONE = 103;   // 6.60: голосовые сообщения
     private static final int REQUEST_FILE_CHOOSER = 202;
     private static final int GOLD = 0xFFC9A227;
     private static final int INK = 0xFF0A0A0C;
@@ -89,6 +91,9 @@ public class MainActivity extends Activity {
     /** Что сохранить, если Android до 10 спрашивает разрешение на память. */
     private String pendingSaveUrl;
     private String pendingSaveName;
+
+    /** 6.60: запрос WebView на микрофон, пока пользователь отвечает на системный вопрос о разрешении. */
+    private PermissionRequest pendingMicRequest;
 
     private interface Callback {
         void done(boolean ok);
@@ -122,6 +127,12 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public boolean notificationsEnabled() {
             return MainActivity.this.notificationsEnabled();
+        }
+
+        /** 6.60: доступ к микрофону для интерфейса: "granted" | "prompt" | "denied". */
+        @JavascriptInterface
+        public String microphoneState() {
+            return MainActivity.this.microphoneState();
         }
 
         /** Точное состояние: "on" | "off" (ещё не спрашивали) | "denied" | "channel". */
@@ -417,6 +428,64 @@ public class MainActivity extends Activity {
         }
     }
 
+    // ------------------------------------------------------------- микрофон (6.60)
+
+    /** Доступ к микрофону словами для интерфейса: "granted" | "prompt" | "denied". */
+    private String microphoneState() {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            return "granted";
+        }
+        boolean asked = prefs().getBoolean("mic_asked", false);
+        boolean mayAsk = !asked || shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO);
+        return mayAsk ? "prompt" : "denied";
+    }
+
+    /**
+     * 6.60: WebView просит доступ к микрофону (navigator.mediaDevices.getUserMedia).
+     * Разрешаем только микрофон и только после системного разрешения RECORD_AUDIO:
+     * первый раз спрашиваем систему, дальше — сразу разрешаем или отказываем.
+     */
+    private void handleMicPermissionRequest(final PermissionRequest request) {
+        if (request == null) return;
+        boolean wantsMic = false;
+        for (String res : request.getResources()) {
+            if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(res)) { wantsMic = true; break; }
+        }
+        if (!wantsMic) {
+            request.deny();
+            return;
+        }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            request.grant(new String[]{PermissionRequest.RESOURCE_AUDIO_CAPTURE});
+            return;
+        }
+        if ("prompt".equals(microphoneState())) {
+            // Спрашиваем систему один раз, ответ обработаем в onRequestPermissionsResult.
+            if (pendingMicRequest != null) {
+                try { pendingMicRequest.deny(); } catch (Exception ignored) {
+                }
+            }
+            pendingMicRequest = request;
+            prefs().edit().putBoolean("mic_asked", true).apply();
+            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, PERMISSION_MICROPHONE);
+            return;
+        }
+        // Запрещено навсегда — система больше не спрашивает: подсказываем и открываем настройки приложения.
+        request.deny();
+        Toast.makeText(this, "Микрофон выключен в настройках приложения — включи его в разделе «Разрешения»",
+                Toast.LENGTH_LONG).show();
+        openAppSettings();
+    }
+
+    private void openAppSettings() {
+        try {
+            Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+            intent.setData(Uri.parse("package:" + getPackageName()));
+            startActivity(intent);
+        } catch (Exception ignored) {
+        }
+    }
+
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions,
                                            int[] grantResults) {
@@ -424,6 +493,16 @@ public class MainActivity extends Activity {
         if (requestCode == PERMISSION_NOTIFICATIONS) {
             if (notificationsEnabled()) pushFcmToken();
             updateNotifyState();
+        }
+        if (requestCode == PERMISSION_MICROPHONE) {   // 6.60: ответ на системный запрос о микрофоне
+            PermissionRequest req = pendingMicRequest;
+            pendingMicRequest = null;
+            if (req != null) {
+                boolean granted = grantResults.length > 0
+                        && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+                if (granted) req.grant(new String[]{PermissionRequest.RESOURCE_AUDIO_CAPTURE});
+                else req.deny();
+            }
         }
         if (requestCode == PERMISSION_STORAGE) {
             String url = pendingSaveUrl;
@@ -745,6 +824,19 @@ public class MainActivity extends Activity {
 
             // Интерфейс открывает выбор файла (фото профиля). Без этого метода
             // в WebView кнопка «выбрать файл» не делает ничего.
+            // 6.60: голосовые сообщения. WebView спрашивает разрешение на микрофон только через
+            // onPermissionRequest; без этого метода getUserMedia() всегда получает отказ,
+            // и кнопка 🎤 в приложении не работает.
+            @Override
+            public void onPermissionRequest(final PermissionRequest request) {
+                runOnUiThread(() -> handleMicPermissionRequest(request));
+            }
+
+            @Override
+            public void onPermissionRequestCanceled(PermissionRequest request) {
+                if (pendingMicRequest == request) pendingMicRequest = null;
+            }
+
             @Override
             public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback,
                                              FileChooserParams params) {
