@@ -445,7 +445,7 @@ const check = (name, good) => results.push([name, !!good]);
     const iAsk = friendly.indexOf('askAndroidMic()');
     check('6.61: в вебе микрофон у приложения просят ДО getUserMedia',
       iAsk > 0 && friendly.indexOf('const micPerm = await askAndroidMic();') > 0
-      && friendly.indexOf('const micPerm = await askAndroidMic();') < friendly.lastIndexOf('getUserMedia({ audio: true })'));
+      && friendly.indexOf('const micPerm = await askAndroidMic();') < friendly.indexOf('stream = await micGetUserMedia();'));
   }
 
   const failed = results.filter(([, ok]) => !ok);

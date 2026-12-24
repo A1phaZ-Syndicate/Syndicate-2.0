@@ -8,7 +8,7 @@
     const { $, state, api, toast, upsertChat, openChat, appendMessage, renderChatList,
             editMessage } = ctx;
     const media = ctx.media || {};
-    const APP_VERSION = window.__syndicateVersion || "6.61";
+    const APP_VERSION = window.__syndicateVersion || "6.62";
     const ONB_PREFIX = "syndicate_onboarded_";
     const WHATS_PREFIX = "syndicate_whatsnew_";
 
@@ -131,6 +131,10 @@
         return "Микрофон не найден — проверь, что он не отключён в системе";
       }
       if (name === "NotReadableError" || name === "TrackStartError") {
+        // 6.62: «занят» бывает и от самой страницы (двойное нажатие, прерванная запись, WebView на паузе).
+        if (app) {
+          return "Микрофон занят или не открылся — нажми 🎤 ещё раз; если не помогает, перезапусти приложение";
+        }
         return "Микрофон занят другим приложением — закрой его и попробуй ещё раз";
       }
       if (app) {
@@ -218,7 +222,37 @@
       } catch (err) { toast(err.message || "Голосовое не отправилось", "error"); }
     }
 
+    // 6.62: два быстрых нажатия 🎤 больше не запускают два getUserMedia разом (второй получал
+    // NotReadableError — «микрофон занят»), и «занят» после системного окна больше не тупик:
+    // ждём мгновение и пробуем ещё раз.
+    let startingVoice = false;
+
     async function startVoice() {
+      if (startingVoice) return;
+      startingVoice = true;
+      try {
+        await startVoiceInner();
+      } finally {
+        startingVoice = false;
+      }
+    }
+
+    function micGetUserMediaOnce() {
+      return navigator.mediaDevices.getUserMedia({ audio: true });
+    }
+
+    async function micGetUserMedia() {
+      try {
+        return await micGetUserMediaOnce();
+      } catch (err) {
+        const name = (err && err.name) || "";
+        if (name !== "NotReadableError" && name !== "TrackStartError") throw err;
+        await new Promise((r) => setTimeout(r, 400));
+        return await micGetUserMediaOnce();
+      }
+    }
+
+    async function startVoiceInner() {
       if (!state.activeId) return;
       if (window.isSecureContext === false) {
         toast("Микрофон работает только по защищённому адресу https://", "error");
@@ -244,7 +278,7 @@
       }
       let stream;
       try {
-        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        stream = await micGetUserMedia();
       } catch (err) {
         try { console.warn("Микрофон:", (err && (err.name || err.message)) || err); } catch (_) {}
         toast(micErrorText(err), "error");
