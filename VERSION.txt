@@ -1,3 +1,25 @@
+ВЕРСИЯ 6.61 — голосовые в приложении: нажатие 🎤 сразу вызывает системный запрос на доступ к микрофону
+
+- 6.61: почему система молчала. В 6.60 системный запрос RECORD_AUDIO вызывался только из onPermissionRequest
+  (когда WebView сам присылает запрос на микрофон во время getUserMedia). Если WebView этот запрос не присылает
+  (не поддерживает, прервал, страница не успела), системное окно не появлялось вовсе, а пользователь видел только
+  подсказку «нажми 🎤 ещё раз».
+- 6.61: Android. В мост SyndicateAndroid добавлен requestMicrophone(): нажали 🎤 — интерфейс зовёт его, приложение
+  само спрашивает у системы RECORD_AUDIO (askMicrophoneInteractive → requestPermissions, PERMISSION_MICROPHONE),
+  не дожидаясь WebView. Ответ уходит в страницу через window.__syndicateMicDone('granted' | 'denied' | 'blocked').
+  onRequestPermissionsResult для PERMISSION_MICROPHONE теперь сообщает ответ и в WebView (grant/deny pendingMicRequest),
+  и в интерфейс; если запрещено навсегда («не спрашивать снова») — тост и сразу настройки приложения (openAppSettings).
+  onPermissionRequest остаётся: когда разрешение уже выдано, WebView получает grant(RESOURCE_AUDIO_CAPTURE) сразу.
+- 6.61: веб. Перед getUserMedia startVoice вызывает askAndroidMic(): в приложении — requestMicrophone() и ждёт ответ
+  (до 60 с), в браузере — сразу getUserMedia как раньше. Понятные подсказки на каждый ответ: «denied» — нажать 🎤
+  и выбрать «Разрешить», «blocked» — где включить микрофон в настройках, «timeout» — попробовать ещё раз.
+  Старое APK (без microphoneState/requestMicrophone) теперь честно говорит: «Это старое приложение Android — обнови
+  его до новой версии APK». Если разрешение выдано, а микрофон не открылся — отдельная подсказка перезапустить.
+- 6.61: тесты — в test_friendly_ui.js: кнопка 🎤 в приложении сначала зовёт requestMicrophone (а не getUserMedia),
+  ответ «denied»/«blocked» даёт нужные подсказки, старое APK просит обновиться, в MainActivity есть мост
+  requestMicrophone/askMicrophoneInteractive/sendMicResult. Версия 6.61: index.html ?v=6.61, APP_VERSION, sw.js
+  (syndicate-shell-v57), test_links_ui.js обновлён под v57.
+
 ВЕРСИЯ 6.60 — голосовые сообщения: в приложении Android спрашивается доступ к микрофону, запись работает
 
 - 6.60: почему не работало. В Android-приложении в манифесте не было разрешения RECORD_AUDIO, а WebView не обрабатывал

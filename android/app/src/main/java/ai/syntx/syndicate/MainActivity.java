@@ -135,6 +135,12 @@ public class MainActivity extends Activity {
             return MainActivity.this.microphoneState();
         }
 
+        /** 6.61: нажали 🎤 — просим микрофон прямо у системы; ответ придёт в window.__syndicateMicDone('granted'|'denied'|'blocked'). */
+        @JavascriptInterface
+        public void requestMicrophone() {
+            runOnUiThread(() -> askMicrophoneInteractive());
+        }
+
         /** Точное состояние: "on" | "off" (ещё не спрашивали) | "denied" | "channel". */
         @JavascriptInterface
         public String notificationState() {
@@ -477,6 +483,37 @@ public class MainActivity extends Activity {
         openAppSettings();
     }
 
+    /**
+     * 6.61: кнопка 🎤 в приложении. Спрашиваем RECORD_AUDIO прямо у системы, не дожидаясь
+     * onPermissionRequest от WebView: так системный запрос появляется сразу по нажатию.
+     * Ответ уходит в страницу: window.__syndicateMicDone('granted' | 'denied' | 'blocked').
+     */
+    private void askMicrophoneInteractive() {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            sendMicResult("granted");
+            return;
+        }
+        if ("prompt".equals(microphoneState())) {
+            prefs().edit().putBoolean("mic_asked", true).apply();
+            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, PERMISSION_MICROPHONE);
+            return;
+        }
+        // Запрещено навсегда — система больше не спрашивает: подсказываем и открываем настройки приложения.
+        Toast.makeText(this, "Микрофон выключен в настройках приложения — включи его в разделе «Разрешения»",
+                Toast.LENGTH_LONG).show();
+        sendMicResult("blocked");
+        openAppSettings();
+    }
+
+    /** 6.61: ответ о микрофоне в интерфейс (window.__syndicateMicDone). */
+    private void sendMicResult(final String state) {
+        runOnUiThread(() -> {
+            if (web == null) return;
+            web.evaluateJavascript(
+                    "window.__syndicateMicDone&&window.__syndicateMicDone('" + state + "');", null);
+        });
+    }
+
     private void openAppSettings() {
         try {
             Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
@@ -494,15 +531,24 @@ public class MainActivity extends Activity {
             if (notificationsEnabled()) pushFcmToken();
             updateNotifyState();
         }
-        if (requestCode == PERMISSION_MICROPHONE) {   // 6.60: ответ на системный запрос о микрофоне
+        if (requestCode == PERMISSION_MICROPHONE) {   // 6.60–6.61: ответ на системный запрос о микрофоне
+            boolean granted = grantResults.length > 0
+                    && grantResults[0] == PackageManager.PERMISSION_GRANTED;
             PermissionRequest req = pendingMicRequest;
             pendingMicRequest = null;
             if (req != null) {
-                boolean granted = grantResults.length > 0
-                        && grantResults[0] == PackageManager.PERMISSION_GRANTED;
                 if (granted) req.grant(new String[]{PermissionRequest.RESOURCE_AUDIO_CAPTURE});
                 else req.deny();
             }
+            boolean blocked = !granted
+                    && !shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO);
+            if (blocked) {
+                Toast.makeText(this, "Микрофон выключен в настройках приложения — включи его в разделе «Разрешения»",
+                        Toast.LENGTH_LONG).show();
+                openAppSettings();
+            }
+            // 6.61: сообщаем ответ интерфейсу (его ждёт window.__syndicateMicDone)
+            sendMicResult(granted ? "granted" : (blocked ? "blocked" : "denied"));
         }
         if (requestCode == PERMISSION_STORAGE) {
             String url = pendingSaveUrl;
