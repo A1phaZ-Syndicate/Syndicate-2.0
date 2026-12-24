@@ -1,3 +1,19 @@
+ВЕРСИЯ 6.62 — голосовые в приложении: запись не срывается на «микрофон занят» после окна разрешения
+
+- 6.62: почему было «микрофон занят». Системное окно разрешения ставит приложение на паузу, onPause зовёт web.onPause().
+  Ответ о микрофоне (window.__syndicateMicDone) уходил в страницу ДО onResume, поэтому getUserMedia вызывался, пока
+  WebView на паузе, и падал с NotReadableError. Вторая причина — двойное нажатие 🎤: два getUserMedia разом, второй падает
+  с той же ошибкой. Третья — прерванная запись, её поток нигде не закрывался.
+- 6.62: Android. MainActivity: activityResumed + pendingMicResult — sendMicResult при паузе откладывает ответ, onResume
+  (после web.onResume() + web.resumeTimers()) отдаёт его странице. onPause сбрасывает activityResumed.
+- 6.62: веб. startVoice → startVoiceInner под флагом startingVoice (двойное нажатие ничего не ломает);
+  micGetUserMedia: при NotReadableError/TrackStartError ждём 400 мс и пробуем ещё раз (один раз). Подсказка про
+  «занят» в приложении: «Микрофон занят или не открылся — нажми 🎤 ещё раз; если не помогает, перезапусти приложение»,
+  в браузере — как раньше («занят другим приложением»).
+- 6.62: тесты — test_friendly_ui.js: двойное нажатие зовёт getUserMedia один раз; «занят» один раз → повтор и запись
+  стартует; в MainActivity есть activityResumed/pendingMicResult и отложенный ответ в onResume. Версия 6.62:
+  index.html ?v=6.62, APP_VERSION, sw.js (syndicate-shell-v58), test_links_ui.js обновлён под v58.
+
 ВЕРСИЯ 6.61 — голосовые в приложении: нажатие 🎤 сразу вызывает системный запрос на доступ к микрофону
 
 - 6.61: почему система молчала. В 6.60 системный запрос RECORD_AUDIO вызывался только из onPermissionRequest

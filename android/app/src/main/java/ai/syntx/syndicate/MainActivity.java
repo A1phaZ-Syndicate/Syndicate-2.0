@@ -95,6 +95,12 @@ public class MainActivity extends Activity {
     /** 6.60: запрос WebView на микрофон, пока пользователь отвечает на системный вопрос о разрешении. */
     private PermissionRequest pendingMicRequest;
 
+    /** 6.62: окно системного разрешения ставит приложение на паузу (WebView тоже). Ответ о микрофоне
+     *  откладываем до onResume — иначе страница зовёт getUserMedia, пока WebView на паузе, и получает
+     *  NotReadableError («микрофон занят»). */
+    private volatile boolean activityResumed = false;
+    private String pendingMicResult = null;
+
     private interface Callback {
         void done(boolean ok);
     }
@@ -505,8 +511,20 @@ public class MainActivity extends Activity {
         openAppSettings();
     }
 
-    /** 6.61: ответ о микрофоне в интерфейс (window.__syndicateMicDone). */
+    /**
+     * 6.61: ответ о микрофоне в интерфейс (window.__syndicateMicDone).
+     * 6.62: если приложение сейчас на паузе (закрывается системное окно разрешения / настройки),
+     * ответ придерживаем до onResume — страница получит его, когда WebView уже проснулся.
+     */
     private void sendMicResult(final String state) {
+        if (!activityResumed) {
+            pendingMicResult = state;
+            return;
+        }
+        deliverMicResult(state);
+    }
+
+    private void deliverMicResult(final String state) {
         runOnUiThread(() -> {
             if (web == null) return;
             web.evaluateJavascript(
@@ -1007,7 +1025,15 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         VISIBLE = true;
-        if (web != null) web.onResume();
+        if (web != null) {
+            web.onResume();
+            web.resumeTimers();
+        }
+        // 6.62: WebView уже проснулся — отдаём отложенный ответ о микрофоне (если ждал).
+        String mic = pendingMicResult;
+        pendingMicResult = null;
+        activityResumed = true;
+        if (mic != null) deliverMicResult(mic);
         notifyResumed();
         updateNotifyState();
     }
@@ -1015,6 +1041,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         VISIBLE = false;
+        activityResumed = false;
         notifyPaused();
         if (web != null) web.onPause();
         super.onPause();
