@@ -8,7 +8,7 @@
     const { $, state, api, toast, upsertChat, openChat, appendMessage, renderChatList,
             editMessage } = ctx;
     const media = ctx.media || {};
-    const APP_VERSION = window.__syndicateVersion || "6.64";
+    const APP_VERSION = window.__syndicateVersion || "6.65";
     const ONB_PREFIX = "syndicate_onboarded_";
     const WHATS_PREFIX = "syndicate_whatsnew_";
 
