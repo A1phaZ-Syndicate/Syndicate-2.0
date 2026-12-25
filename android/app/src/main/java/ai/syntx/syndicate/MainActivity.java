@@ -33,6 +33,7 @@ import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
 import android.webkit.URLUtil;
 import android.webkit.WebChromeClient;
+import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
@@ -69,7 +70,7 @@ import java.net.URL;
 public class MainActivity extends Activity {
 
     /** Адрес мессенджера. Без слэша на конце — так проще клеить пути. */
-    private static final String DEFAULT_SERVER = "https://syndicate-a1phaz.msk1.amvera.tech";
+    private static final String DEFAULT_SERVER = "https://syndicate-a1phaz.msk1.amvera.dev";
 
     private static final String PREFS = "syndicate";
     private static final String KEY_SERVER = "server";
@@ -851,9 +852,11 @@ public class MainActivity extends Activity {
                     prefs().edit().putString(KEY_SERVER, DEFAULT_SERVER).apply();
                     showWeb(DEFAULT_SERVER);
                 } else {
-                    showSetup(DEFAULT_SERVER,
-                            "Сервер " + DEFAULT_SERVER + " не ответил. "
-                                    + "Проверь интернет — или введи другой адрес.");
+                    // 6.65: /healthz не ответил — не сдаёмся сразу, а пробуем открыть сам мессенджер:
+                    // проверка могла не пройти из-за медленного старта сервера. Если и страница не
+                    // откроется, onReceivedError покажет экран адреса с понятной ошибкой.
+                    prefs().edit().putString(KEY_SERVER, DEFAULT_SERVER).apply();
+                    showWeb(DEFAULT_SERVER);
                 }
             }
         });
@@ -892,7 +895,7 @@ public class MainActivity extends Activity {
         box.addView(hint);
 
         final EditText input = new EditText(this);
-        input.setHint("https://…amvera.tech");
+        input.setHint("https://…amvera.dev");
         input.setText(preset);
         input.setSingleLine(true);
         input.setInputType(InputType.TYPE_TEXT_VARIATION_URI | InputType.TYPE_CLASS_TEXT);
@@ -920,7 +923,7 @@ public class MainActivity extends Activity {
                 final String url = normalize(input.getText().toString());
                 if (url == null) {
                     status.setTextColor(0xFFD98B7F);
-                    status.setText("Не похоже на адрес. Нужен вида https://имя.amvera.tech");
+                    status.setText("Не похоже на адрес. Нужен вида https://имя.amvera.dev");
                     return;
                 }
                 status.setTextColor(0xFF8D8677);
@@ -971,25 +974,26 @@ public class MainActivity extends Activity {
             @Override
             public void run() {
                 boolean ok = false;
-                HttpURLConnection connection = null;
-                try {
-                    connection = (HttpURLConnection) new URL(base + "/healthz").openConnection();
-                    connection.setConnectTimeout(8000);
-                    connection.setReadTimeout(8000);
-                    connection.setRequestMethod("GET");
-                    if (connection.getResponseCode() == 200) {
-                        BufferedReader reader = new BufferedReader(
-                                new InputStreamReader(connection.getInputStream(), "UTF-8"));
-                        StringBuilder body = new StringBuilder();
-                        String line;
-                        while ((line = reader.readLine()) != null) body.append(line);
-                        reader.close();
-                        ok = body.toString().contains("\"ok\"");
+                // 6.65: два захода — сервер на Amvera после простоя отвечает не с первого раза.
+                // Живым считаем любой ответ 2xx/3xx: сайт может работать, даже если /healthz
+                // задумался над базой и ответил ошибкой.
+                for (int attempt = 0; attempt < 2 && !ok; attempt++) {
+                    if (attempt > 0) {
+                        try { Thread.sleep(1200); } catch (InterruptedException ignored) { break; }
                     }
-                } catch (Exception ignored) {
-                    ok = false;
-                } finally {
-                    if (connection != null) connection.disconnect();
+                    HttpURLConnection connection = null;
+                    try {
+                        connection = (HttpURLConnection) new URL(base + "/healthz").openConnection();
+                        connection.setConnectTimeout(10000);
+                        connection.setReadTimeout(10000);
+                        connection.setRequestMethod("GET");
+                        int code = connection.getResponseCode();
+                        ok = code >= 200 && code < 400;
+                    } catch (Exception ignored) {
+                        ok = false;
+                    } finally {
+                        if (connection != null) connection.disconnect();
+                    }
                 }
                 final boolean result = ok;
                 new Handler(Looper.getMainLooper()).post(new Runnable() {
@@ -1084,6 +1088,26 @@ public class MainActivity extends Activity {
             @Override
             public void onPageFinished(WebView view, String url) {
                 pushFcmToken();
+            }
+
+            // 6.65: страница не открылась (сервер не ответил, нет интернета) — показываем экран адреса
+            // с причиной, а не пустой экран ошибки Chrome.
+            @Override
+            public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+                if (request == null || !request.isForMainFrame()) return;
+                if (view != web) return;
+                String desc = "";
+                try { desc = error == null || error.getDescription() == null ? "" : String.valueOf(error.getDescription()); } catch (Exception ignored) {}
+                final String reason = desc;
+                view.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        showSetup(DEFAULT_SERVER,
+                                "Сервер " + DEFAULT_SERVER + " не ответил"
+                                        + (reason.isEmpty() ? "" : " (" + reason + ")")
+                                        + ". Проверь интернет — или введи другой адрес.");
+                    }
+                });
             }
 
             @Override

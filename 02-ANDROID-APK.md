@@ -108,7 +108,7 @@ GitHub бесплатен для такого использования, кар
 Вшитый адрес:
 
 ```
-https://syndicate-a1phaz.msk1.amvera.tech
+https://syndicate-a1phaz.msk1.amvera.dev
 ```
 
 Он прописан константой `DEFAULT_SERVER` в
