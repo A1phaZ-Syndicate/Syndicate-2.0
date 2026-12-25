@@ -67,7 +67,14 @@ android {
             }
         }
         release {
-            isMinifyEnabled = false
+            // 6.66: R8 убирает из APK неиспользуемые классы библиотек (Firebase, Play Services, Kotlin)
+            // и лишние ресурсы — APK становится в разы меньше, а холодный старт быстрее.
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
             if (hasSigningKey) {
                 signingConfig = signingConfigs.getByName("syndicate")
             } else {

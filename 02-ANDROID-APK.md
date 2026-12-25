@@ -84,13 +84,13 @@ GitHub бесплатен для такого использования, кар
 
 1. В том же запуске прокрути вниз до блока **Artifacts**.
 2. Скачай **syndicate-apk** — придёт архив `.zip`.
-3. Распакуй его: внутри `app-debug.apk`. Это и есть приложение.
+3. Распакуй его: внутри `app-release.apk`. Это и есть приложение.
 
 ---
 
 ## Шаг 6. Установить на телефон
 
-1. Перекинь `app-debug.apk` на телефон — кабелем, через облако или отправь себе
+1. Перекинь `app-release.apk` на телефон — кабелем, через облако или отправь себе
    в мессенджер.
 2. Открой файл на телефоне.
 3. Android спросит разрешение на установку из неизвестного источника —
@@ -163,10 +163,10 @@ yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses
 $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0"
 
 cd ~/Загрузки/messenger/android
-gradle assembleDebug
+gradle assembleRelease
 ```
 
-Файл появится в `app/build/outputs/apk/debug/app-debug.apk`.
+Файл появится в `app/build/outputs/apk/release/app-release.apk`.
 
 Честно: путь через GitHub проще и не требует ничего устанавливать. Локальная сборка
 оправдана, только если ты не хочешь выкладывать код публично.
@@ -235,7 +235,7 @@ gradle assembleDebug
 - `versionName` 1.3 (`versionCode` = 100 + номер сборки GitHub Actions — как раньше).
 
 Как пересобрать — шаги те же, что выше: залить архив в GitHub → Actions →
-«Собрать APK» → скачать `app-debug.apk` → поставить поверх старой версии
+«Собрать APK» → скачать `app-release.apk` → поставить поверх старой версии
 (подпись та же — `android/syndicate-release.jks`).
 
 
@@ -266,7 +266,7 @@ gradle assembleDebug
 1. Залить архив в GitHub целиком (в нём есть `android/syndicate-release.jks`) → Actions →
    «Собрать APK».
 2. Убедиться, что шаг «Проверить подпись и версию APK» зелёный.
-3. Скачать `app-debug.apk` и поставить **поверх** старого. Если именно сейчас телефон скажет
+3. Скачать `app-release.apk` и поставить **поверх** старого. Если именно сейчас телефон скажет
    «Приложение не установлено» — значит, установленная версия была подписана другим (случайным)
    ключом. Тогда один раз удалить приложение, поставить этот APK — и все следующие сборки
    будут вставать поверх.
@@ -306,7 +306,7 @@ web.evaluateJavascript("(function(){try{return !!(window.syndicateBack && window
 - Сервер обновлять тоже: в 6.28 появились поиск по всей переписке (`/api/messages/search`), черновики, очередь
   исходящих с `client_id` (без нового сервера повторы отправки дадут дубли) и настройки отображения.
 - Остальное (поиск, черновики, настройки, счётчик в заголовке) — это веб-часть и приходит с сервером без пересборки.
-- Собрать: загрузить код в репозиторий → GitHub Actions → «Собрать APK» → скачать `app-debug.apk` → поставить поверх 1.5.
+- Собрать: загрузить код в репозиторий → GitHub Actions → «Собрать APK» → скачать `app-release.apk` → поставить поверх 1.5.
 
 
 ## Версия 6.17 — «Покинуть чат» (APK пересобирать не обязательно)
@@ -333,7 +333,7 @@ web.evaluateJavascript("(function(){try{return !!(window.syndicateBack && window
 
 Теперь плагин подключается, только если файл есть:
 
-- **без `google-services.json`** — `gradle assembleDebug` собирает APK; приложение работает,
+- **без `google-services.json`** — `gradle assembleRelease` собирает APK; приложение работает,
   уведомления приходят, пока оно открыто; шаг workflow «Проверить google-services.json»
   пишет в лог пометку, что push в закрытом приложении не включены;
 - **с `google-services.json` в `android/app/`** — всё как раньше, FCM-уведомления работают;

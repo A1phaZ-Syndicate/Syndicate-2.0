@@ -1,3 +1,28 @@
+ВЕРСИЯ 6.67 — экран часов и календаря по кнопке в меню приложения
+
+- 6.67: в боковое меню добавлен пункт «Часы и календарь». Экран показывает местное время с секундами и полную дату;
+  календарь с понедельника по воскресенье, переходом на соседние месяцы, выделением сегодняшнего дня и выбором даты.
+- 6.67: экран закрывается кнопкой X, нажатием на затемнённый фон, Esc и системной кнопкой «Назад» Android. Таймер
+  часов работает только пока экран открыт; данные берутся с устройства, без сторонних библиотек и сетевых запросов.
+- 6.67: адаптивная разметка для узких и невысоких экранов, безопасные отступы для вырезов. Модуль static/js/clock-calendar.js
+  включён в HTML и service worker. Кэш оболочки обновлён: syndicate-shell-v63; web-версия 6.67.
+
+ВЕРСИЯ 6.66 — APK легче и запускается быстрее: release-сборка с R8, без ожидания проверки сервера
+
+- 6.66: размер APK. Причина — сборка была debug, без R8: classes.dex занимал 2,25 МБ из 2,7 МБ (Firebase, Play
+  Services, Kotlin целиком, включая неиспользуемое). В build.gradle.kts для release включены isMinifyEnabled = true и
+  isShrinkResources = true, добавлен android/app/proguard-rules.pro (сохраняет мост @JavascriptInterface
+  SyndicateAndroid, MessagingService, Notifications и классы Firebase Messaging).
+- 6.66: workflow .github/workflows/build-apk.yml переведён на assembleRelease, готовый файл —
+  android/app/build/outputs/apk/release/app-release.apk (подпись тот же syndicate-release.jks).
+- 6.66: скорость запуска. Раньше первый запуск шёл через экран «ПОДКЛЮЧАЮСЬ К СЕРВЕРУ…» и ждал /healthz (8–10 с,
+  два захода) до открытия WebView. Теперь showSplash() сразу пишет DEFAULT_SERVER в настройки и вызывает showWeb() —
+  мессенджер открывается без ожидания, а при недоступном сервере onReceivedError покажет экран адреса с причиной.
+- 6.66: чистка проекта. Удалены __pycache__ (корень и tests), tests/_tmp_hint.js, android/.gradle, android/app/build
+  (пересобран заново), android/local.properties не кладётся в архив. Добавлен .gitignore
+  (__pycache__, *.pyc, android/.gradle, android/app/build, android/local.properties, .env, *.db).
+- 6.66: версия 6.66: index.html ?v=6.66, APP_VERSION, sw.js (syndicate-shell-v62), test_links_ui.js обновлён под v62.
+
 ВЕРСИЯ 6.65 — приложение не застревает на «сервер не ответил»: повтор проверки и открытие сайта напрямую
 
 - 6.65: почему «APK не работает» после смены адреса на .dev. Стартовая проверка check(DEFAULT_SERVER) стучалась в

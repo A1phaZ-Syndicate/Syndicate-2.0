@@ -845,21 +845,12 @@ public class MainActivity extends Activity {
         root.addView(box, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        check(DEFAULT_SERVER, new Callback() {
-            @Override
-            public void done(boolean ok) {
-                if (ok) {
-                    prefs().edit().putString(KEY_SERVER, DEFAULT_SERVER).apply();
-                    showWeb(DEFAULT_SERVER);
-                } else {
-                    // 6.65: /healthz не ответил — не сдаёмся сразу, а пробуем открыть сам мессенджер:
-                    // проверка могла не пройти из-за медленного старта сервера. Если и страница не
-                    // откроется, onReceivedError покажет экран адреса с понятной ошибкой.
-                    prefs().edit().putString(KEY_SERVER, DEFAULT_SERVER).apply();
-                    showWeb(DEFAULT_SERVER);
-                }
-            }
-        });
+        // 6.66: раньше запуск ждал ответа /healthz (до 8–10 секунд, а на медленной сети — два
+        // захода подряд), и только потом открывался мессенджер. Теперь адрес записывается сразу
+        // и WebView открывается без ожидания — страница и так грузится параллельно.
+        // Если сервер не ответит, onReceivedError покажет экран адреса с причиной.
+        prefs().edit().putString(KEY_SERVER, DEFAULT_SERVER).apply();
+        showWeb(DEFAULT_SERVER);
     }
 
     // ------------------------------------------------------------- адрес сервера
