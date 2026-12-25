@@ -3,7 +3,7 @@
   "use strict";
 
   const $ = (sel) => document.querySelector(sel);
-  const APP_VERSION = "6.65";
+  const APP_VERSION = "6.67";
   window.__syndicateVersion = APP_VERSION;
 
   // Страница могла прийти из старого кеша (service worker отдаёт её из кеша) и
@@ -3383,6 +3383,7 @@
       return true;
     }
     if (runMod(4)) return true;                                        // 6.59: меню в шапке (раньше остальных окон)
+    if (runMod(5)) return true;                                        // 6.67: часы и календарь
     if (runMod(10)) return true;                                       // поиск по всем чатам
     if (shown("#search-modal")) { $("#search-modal").classList.add("hidden"); return true; }
     if (shown("#people-search-panel")) { closePeopleSearch(); return true; }
@@ -3411,7 +3412,7 @@
 
   // Верхнее (последнее открытое) окно — чтобы Tab не выпускал из него фокус.
   function topDialog() {
-    const order = ["#search-all-panel", "#settings-panel", "#admin-panel", "#search-modal", "#forward-modal",
+    const order = ["#clock-calendar", "#search-all-panel", "#settings-panel", "#admin-panel", "#search-modal", "#forward-modal",
                    "#pchannel-modal", "#modal", "#channels-modal", "#msg-actions", "#msg-delete", "#password-modal", "#chat-actions", "#leave-chat"];
     for (const sel of order) {
       const el = $(sel);

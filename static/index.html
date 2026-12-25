@@ -12,7 +12,7 @@
 <meta name="apple-mobile-web-app-title" content="Синдикат">
 <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
 <link rel="icon" href="/static/icons/icon-32.png">
-<link rel="stylesheet" href="/static/style.css?v=6.65">
+<link rel="stylesheet" href="/static/style.css?v=6.67">
 <script>
 /* 6.40: тема оформления применяется до первой отрисовки — без мигания «чужой» палитрой */
 (function () {
@@ -85,6 +85,10 @@
             <span class="side-menu-ico" aria-hidden="true">⭐</span>
             <span class="side-menu-label">Избранное</span>
           </button>
+          <button id="btn-clock-calendar" type="button" title="Часы и календарь" aria-label="Часы и календарь" role="menuitem">
+            <span class="side-menu-ico" aria-hidden="true">◷</span>
+            <span class="side-menu-label">Часы и календарь</span>
+          </button>
           <button id="btn-search-people" type="button" title="Найти человека" aria-label="Найти человека"
                 aria-expanded="false" aria-controls="people-search-panel" role="menuitem">
             <span class="side-menu-ico" aria-hidden="true"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
@@ -130,10 +134,13 @@
     <!-- 6.58: «Что нового» — короткая плашка после обновления, один раз на версию -->
     <div id="whatsnew" class="whatsnew hidden" role="status">
       <div class="whatsnew-head">
-        <b>Что нового в 6.65</b>
+        <b>Что нового в 6.67</b>
         <button type="button" id="whatsnew-close" class="whatsnew-close" aria-label="Скрыть">✕</button>
       </div>
       <ul class="whatsnew-list">
+        <li>Часы и календарь — открой из меню «⋯»: текущее время, дата, выбор дня и переключение месяцев</li>
+        <li>Приложение стало легче: release-сборка обжата R8, APK уменьшился почти в 2 раза</li>
+        <li>Быстрее запуск: мессенджер открывается сразу, без ожидания проверки сервера</li>
         <li>Приложение больше не сдаётся, если сервер не ответил на стартовую проверку: пробует ещё раз и открывает мессенджер напрямую</li>
         <li>Новый адрес сервера в приложении: syndicate-a1phaz.msk1.amvera.dev (после обновления нужно войти заново)</li>
         <li>Голосовые в приложении: запись идёт родным диктофоном Android — «микрофон занят» больше нет, видно, что запись идёт</li>
@@ -542,6 +549,24 @@
   </div>
 </div>
 
+<div id="clock-calendar" class="clock-calendar hidden" role="dialog" aria-modal="true" aria-labelledby="clock-calendar-title">
+  <section class="clock-calendar-card">
+    <header class="clock-calendar-head">
+      <div><div class="clock-calendar-kicker">ВРЕМЯ И ДАТА</div><h2 id="clock-calendar-title">Часы и календарь</h2></div>
+      <button type="button" id="clock-calendar-close" class="chip-cancel" aria-label="Закрыть часы и календарь">✕</button>
+    </header>
+    <div class="clock-face" aria-label="Текущее местное время"><time id="clock-time" class="clock-time">00:00:00</time><div id="clock-date" class="clock-date"></div></div>
+    <div class="calendar-head">
+      <button type="button" id="calendar-prev" class="calendar-nav" aria-label="Предыдущий месяц">‹</button>
+      <div id="calendar-month" class="calendar-month" aria-live="polite"></div>
+      <button type="button" id="calendar-next" class="calendar-nav" aria-label="Следующий месяц">›</button>
+    </div>
+    <div class="calendar-weekdays" aria-hidden="true"><span>Пн</span><span>Вт</span><span>Ср</span><span>Чт</span><span>Пт</span><span>Сб</span><span>Вс</span></div>
+    <div id="calendar-days" class="calendar-days" role="grid" aria-label="Дни месяца"></div>
+    <footer class="calendar-footer"><div id="calendar-selected" class="calendar-selected"></div><button type="button" id="calendar-today" class="calendar-today">Сегодня</button></footer>
+  </section>
+</div>
+
 <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
 <div id="install-banner" class="install-banner hidden">
@@ -553,14 +578,15 @@
   <button id="install-close" class="install-close" type="button" title="Скрыть" aria-label="Скрыть">✕</button>
 </div>
 
-<script src="/static/js/media.js?v=6.65"></script>
-<script src="/static/js/search.js?v=6.65"></script>
-<script src="/static/js/groups.js?v=6.65"></script>
-<script src="/static/js/settings.js?v=6.65"></script>
-<script src="/static/js/badge.js?v=6.65"></script>
-<script src="/static/js/admin.js?v=6.65"></script>
-<script src="/static/js/channels.js?v=6.65"></script>
-<script src="/static/js/friendly.js?v=6.65"></script>
-<script src="/static/app.js?v=6.65"></script>
+<script src="/static/js/media.js?v=6.67"></script>
+<script src="/static/js/search.js?v=6.67"></script>
+<script src="/static/js/groups.js?v=6.67"></script>
+<script src="/static/js/settings.js?v=6.67"></script>
+<script src="/static/js/clock-calendar.js?v=6.67"></script>
+<script src="/static/js/badge.js?v=6.67"></script>
+<script src="/static/js/admin.js?v=6.67"></script>
+<script src="/static/js/channels.js?v=6.67"></script>
+<script src="/static/js/friendly.js?v=6.67"></script>
+<script src="/static/app.js?v=6.67"></script>
 </body>
 </html>

@@ -117,7 +117,7 @@ const messagesPosts = (calls) => calls.filter((c) => c[1] === 'POST' && /\/messa
     push('модули подключаются по порядку перед app.js',
       JSON.stringify(rel) === JSON.stringify([
         'static/js/media.js', 'static/js/search.js', 'static/js/groups.js',
-        'static/js/settings.js', 'static/js/badge.js', 'static/js/admin.js',
+        'static/js/settings.js', 'static/js/clock-calendar.js', 'static/js/badge.js', 'static/js/admin.js',
         'static/js/channels.js', 'static/js/friendly.js', 'static/app.js']));
     const html = fs.readFileSync(path.join(ROOT, 'static/index.html'), 'utf8');
     // 6.44: версию берём из index.html — проверки не устаревают с каждым выпуском
