@@ -3,7 +3,7 @@
   "use strict";
 
   const $ = (sel) => document.querySelector(sel);
-  const APP_VERSION = "6.63";
+  const APP_VERSION = "6.64";
   window.__syndicateVersion = APP_VERSION;
 
   // Страница могла прийти из старого кеша (service worker отдаёт её из кеша) и

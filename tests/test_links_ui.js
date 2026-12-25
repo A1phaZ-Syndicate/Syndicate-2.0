@@ -144,7 +144,7 @@ function boot(android) {
     /@JavascriptInterface\s+public void openExternal\(String url\)/.test(java) && java.includes('new Intent(Intent.ACTION_VIEW, Uri.parse(raw))')]);
   const css = fs.readFileSync(path.join(ROOT, 'static/style.css'), 'utf8');
   res.push(['стиль ссылки .msg-link добавлен в оформление', css.includes('.msg-link')]);
-  res.push(['service worker обновлён до новой версии оболочки', fs.readFileSync(path.join(ROOT, 'static/sw.js'), 'utf8').includes('syndicate-shell-v59')]);
+  res.push(['service worker обновлён до новой версии оболочки', fs.readFileSync(path.join(ROOT, 'static/sw.js'), 'utf8').includes('syndicate-shell-v60')]);
 
   const failed = res.filter(([, ok]) => !ok);
   for (const [name, ok] of res) console.log((ok ? 'OK ' : 'FAIL ') + name);
